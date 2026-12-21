@@ -1,0 +1,452 @@
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+
+// Load optional .env
+try {
+  const envPath = path.join(__dirname, '.env');
+  if (fs.existsSync(envPath)) {
+    for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/i);
+      if (m && !process.env[m[1]]) {
+        process.env[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
+      }
+    }
+  }
+} catch {}
+
+const PORT = Number(process.env.PORT) || 3001;
+const REJSEPLAN_GATE_URL = 'https://www.rejseplan.dk/gate';
+const HAFAS_HEADERS = {
+  'content-type': 'application/json',
+  origin: 'https://www.rejseplan.dk',
+  referer: 'https://www.rejseplan.dk/',
+};
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
+
+function readJsonBody(req, limitBytes = 15 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > limitBytes) {
+        reject(new Error('Request body er for stor.'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+      } catch {
+        reject(new Error('Ugyldig JSON i request.'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function callHafasGate(svcReqL) {
+  const payload = {
+    id: `vejarb_${Date.now().toString(36)}`,
+    ver: '1.96',
+    lang: 'da',
+    auth: { type: 'AID', aid: 'nextgen' },
+    client: { id: 'HAFAS', type: 'WEB', name: 'Rejseplan', l: 'vs_webapp' },
+    svcReqL,
+  };
+  const response = await fetch(REJSEPLAN_GATE_URL, {
+    method: 'POST',
+    headers: HAFAS_HEADERS,
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!response.ok) {
+    throw new Error(`Rejseplanen svarede med HTTP ${response.status}.`);
+  }
+  const data = await response.json();
+  if (data.err && data.err !== 'OK') {
+    throw new Error(`Rejseplanen API-fejl (${data.err}): ${data.errTxt || 'Ukendt fejl'}`);
+  }
+  return data;
+}
+
+function decodePoly(str) {
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  const coords = [];
+  while (index < str.length) {
+    let b;
+    let shift = 0;
+    let result = 0;
+    do {
+      b = str.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lat += result & 1 ? ~(result >> 1) : result >> 1;
+    shift = 0;
+    result = 0;
+    do {
+      b = str.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lng += result & 1 ? ~(result >> 1) : result >> 1;
+    coords.push([lat / 1e5, lng / 1e5]);
+  }
+  return coords;
+}
+
+function toMetersXY(lat, lon, refLat) {
+  const ky = 111320;
+  const kx = 111320 * Math.cos((refLat * Math.PI) / 180);
+  return [lon * kx, lat * ky];
+}
+
+function distPointToSegM(p, a, b, refLat) {
+  const [px, py] = toMetersXY(p[0], p[1], refLat);
+  const [ax, ay] = toMetersXY(a[0], a[1], refLat);
+  const [bx, by] = toMetersXY(b[0], b[1], refLat);
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  let t = 0;
+  if (lenSq > 0) {
+    t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  }
+  const cx = ax + t * dx;
+  const cy = ay + t * dy;
+  return Math.hypot(px - cx, py - cy);
+}
+
+function segsIntersect(a, b, c, d, refLat) {
+  const [ax, ay] = toMetersXY(a[0], a[1], refLat);
+  const [bx, by] = toMetersXY(b[0], b[1], refLat);
+  const [cx, cy] = toMetersXY(c[0], c[1], refLat);
+  const [dx, dy] = toMetersXY(d[0], d[1], refLat);
+  const ccw = (p1x, p1y, p2x, p2y, p3x, p3y) =>
+    (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
+  return (
+    ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
+    ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy)
+  );
+}
+
+function minDistBetweenPolylines(polyA, polyB, refLat) {
+  if (!polyA.length || !polyB.length) return Infinity;
+  let minD = Infinity;
+  for (let i = 0; i < polyA.length; i++) {
+    for (let j = 0; j < polyB.length - 1; j++) {
+      const d = distPointToSegM(polyA[i], polyB[j], polyB[j + 1], refLat);
+      if (d < minD) minD = d;
+    }
+    if (polyB.length === 1) {
+      const [px, py] = toMetersXY(polyA[i][0], polyA[i][1], refLat);
+      const [qx, qy] = toMetersXY(polyB[0][0], polyB[0][1], refLat);
+      const d = Math.hypot(px - qx, py - qy);
+      if (d < minD) minD = d;
+    }
+  }
+  for (let j = 0; j < polyB.length; j++) {
+    for (let i = 0; i < polyA.length - 1; i++) {
+      const d = distPointToSegM(polyB[j], polyA[i], polyA[i + 1], refLat);
+      if (d < minD) minD = d;
+    }
+  }
+  for (let i = 0; i < polyA.length - 1; i++) {
+    for (let j = 0; j < polyB.length - 1; j++) {
+      if (segsIntersect(polyA[i], polyA[i + 1], polyB[j], polyB[j + 1], refLat)) {
+        return 0;
+      }
+    }
+  }
+  return minD;
+}
+
+function getDefaultCheckDates() {
+  // Use fixed upcoming non-holiday school-week dates (Tue, Fri, Sun) in Jan/Feb/May/Oct
+  // or next Tuesday/Friday/Sunday outside Jul & late Dec
+  const now = new Date();
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if ((base.getMonth() === 11 && base.getDate() >= 19) || base.getMonth() === 6) {
+    base.setFullYear(base.getMonth() === 11 ? base.getFullYear() + 1 : base.getFullYear());
+    base.setMonth(base.getMonth() === 11 ? 0 : 7);
+    base.setDate(12);
+  }
+  const fmt = (d) =>
+    `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const findNextDow = (dow) => {
+    const d = new Date(base);
+    const diff = (dow - d.getDay() + 7) % 7 || 7;
+    d.setDate(d.getDate() + diff);
+    return fmt(d);
+  };
+  return [findNextDow(2), findNextDow(5), findNextDow(0)]; // Tue, Fri, Sun
+}
+
+async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detourSegments = [], dates }) {
+  const locData = await callHafasGate([
+    {
+      meth: 'LocGeoPos',
+      req: {
+        ring: { cCrd: { x: Math.round(lon * 1e6), y: Math.round(lat * 1e6) }, maxDist: radius },
+        getStops: true,
+        getPOIs: false,
+        maxLoc: 25,
+      },
+      id: '0',
+    },
+  ]);
+
+  const rawStops = locData.svcResL?.[0]?.res?.locL || [];
+  const stops = rawStops
+    .filter((s) => s && s.extId)
+    .map((s) => ({
+      name: s.name,
+      extId: s.extId,
+      lat: s.crd.y / 1e6,
+      lon: s.crd.x / 1e6,
+      dist: s.dist,
+    }));
+
+  if (!stops.length) {
+    return { stops: [], routes: [], dates: [] };
+  }
+
+  const checkDates = Array.isArray(dates) && dates.length ? dates : getDefaultCheckDates();
+  const targetStops = stops.slice(0, 12);
+  const stbReqs = [];
+  for (const d of checkDates) {
+    for (const s of targetStops) {
+      stbReqs.push({
+        meth: 'StationBoard',
+        req: { stbLoc: { extId: s.extId }, type: 'DEP', date: d, time: '053000', dur: 1140, maxJny: 100 },
+        id: `${d}_${s.extId}`,
+      });
+    }
+  }
+
+  const stbData = await callHafasGate(stbReqs);
+  const routeMap = new Map();
+
+  (stbData.svcResL || []).forEach((res, idx) => {
+    const reqId = stbReqs[idx].id;
+    const [dateStr, stopExtId] = reqId.split('_');
+    const stopObj = targetStops.find((s) => s.extId === stopExtId);
+    const prods = res.res?.common?.prodL || [];
+    const jnys = res.res?.jnyL || [];
+    for (const j of jnys) {
+      const p = prods[j.prodX] || {};
+      const lineName = (p.name || 'Ukendt').trim();
+      const dirTxt = (j.dirTxt || '').trim();
+      const key = `${lineName}|||${dirTxt}`;
+      if (!routeMap.has(key)) {
+        routeMap.set(key, {
+          lineName,
+          dirTxt,
+          category: p.prodCtx?.catOutL || p.cls || '',
+          sampleJid: j.jid,
+          departures: new Map(), // stopName -> Set of HH:MM
+        });
+      }
+      const entry = routeMap.get(key);
+      if (stopObj && j.stbStop?.dTimeS) {
+        if (!entry.departures.has(stopObj.name)) entry.departures.set(stopObj.name, new Set());
+        const t = j.stbStop.dTimeS;
+        entry.departures.get(stopObj.name).add(`${t.slice(0, 2)}:${t.slice(2, 4)}`);
+      }
+    }
+  });
+
+  const routeEntries = [...routeMap.values()];
+  const jidReqs = routeEntries.map((r, i) => ({
+    meth: 'JourneyDetails',
+    req: { jid: r.sampleJid, getPolyline: true },
+    id: String(i),
+  }));
+
+  const jnyData = jidReqs.length ? await callHafasGate(jidReqs) : { svcResL: [] };
+
+  const closurePoly = closedSegment.length ? closedSegment : [[lat, lon]];
+  const results = [];
+
+  (jnyData.svcResL || []).forEach((res, i) => {
+    const r = routeEntries[i];
+    const jny = res.res?.journey;
+    const locs = res.res?.common?.locL || [];
+    const enc = res.res?.common?.polyL?.[0]?.crdEncYX;
+    const fullPoly = enc ? decodePoly(enc) : [];
+
+    // Filter polyline to within ~4 km of work site for map display & distance calc
+    const localPoly = fullPoly.filter(([lt, ln]) => {
+      const [dx, dy] = toMetersXY(lt - lat, ln - lon, lat);
+      return Math.hypot(dx, dy) < 4000;
+    });
+
+    const minDistClosure = Math.round(minDistBetweenPolylines(fullPoly, closurePoly, lat));
+    let minDistDetour = Infinity;
+    for (const det of detourSegments) {
+      const d = minDistBetweenPolylines(fullPoly, det, lat);
+      if (d < minDistDetour) minDistDetour = d;
+    }
+
+    let impact = 'unaffected';
+    if (minDistClosure <= 45) {
+      impact = 'direct';
+    } else if (minDistClosure <= 220 || minDistDetour <= 45) {
+      impact = 'indirect';
+    }
+
+    const stopNames = (jny?.stopL || []).map((s) => locs[s.locX]?.name).filter(Boolean);
+    const localStopSet = new Set(stops.map((s) => s.name));
+    let firstIdx = stopNames.findIndex((n) => localStopSet.has(n));
+    let lastIdx = -1;
+    stopNames.forEach((n, idx) => {
+      if (localStopSet.has(n)) lastIdx = idx;
+    });
+    const contextStops =
+      firstIdx >= 0
+        ? stopNames.slice(Math.max(0, firstIdx - 1), Math.min(stopNames.length, lastIdx + 2))
+        : stopNames.slice(0, 6);
+
+    const depObj = {};
+    for (const [sName, times] of r.departures) {
+      depObj[sName] = [...times].sort();
+    }
+
+    results.push({
+      lineName: r.lineName,
+      dirTxt: r.dirTxt,
+      impact,
+      minDistClosure,
+      minDistDetour: Number.isFinite(minDistDetour) ? Math.round(minDistDetour) : null,
+      contextStops,
+      departures: depObj,
+      localPoly,
+    });
+  });
+
+  const order = { direct: 0, indirect: 1, unaffected: 2 };
+  results.sort((a, b) => order[a.impact] - order[b.impact] || a.minDistClosure - b.minDistClosure);
+
+  return { stops, routes: results, dates: checkDates };
+}
+
+async function analyzePlanWithGemini({ imageBase64, mimeType, extractedText, apiKey }) {
+  const key = (apiKey || process.env.GEMINI_API_KEY || '').trim();
+  if (!key) {
+    throw new Error('Ingen Gemini API-nøgle angivet.');
+  }
+
+  const prompt = `Du analyserer en dansk vejarbejds-skilteplan (fx fra skilteplanen.dk).
+Udtræk følgende som ren JSON (uden markdown-kodeblok):
+{
+  "title": "kort projektnavn",
+  "address": "adresse eller vej + by",
+  "lat": <tal eller null hvis ikke synlig>,
+  "lon": <tal eller null hvis ikke synlig>,
+  "closedStreet": "navn på den spærrede vej",
+  "closedDescription": "præcis beskrivelse af hvilken strækning der er spærret (fra-til)",
+  "detourDescription": "beskrivelse af gul omkørsel hvis vist, ellers tom streng",
+  "blindVejInfo": "hvor der er skiltet med blind vej",
+  "notes": "vigtige detaljer om kryds der stadig er åbne eller lukkede"
+}
+${extractedText ? `\nUdtrukket PDF-tekst fra dokumentet:\n${extractedText.slice(0, 3000)}` : ''}`;
+
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`;
+  const body = {
+    contents: [
+      {
+        parts: [
+          { text: prompt },
+          { inline_data: { mime_type: mimeType || 'image/png', data: imageBase64 } },
+        ],
+      },
+    ],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
+  };
+
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  });
+
+  if (!resp.ok) {
+    const errTxt = await resp.text();
+    throw new Error(`Gemini API fejl (${resp.status}): ${errTxt.slice(0, 200)}`);
+  }
+
+  const data = await resp.json();
+  const txt = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  return JSON.parse(txt);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+
+  if (req.method === 'GET' && url.pathname === '/api/config') {
+    return sendJson(res, 200, { hasServerGeminiKey: Boolean(process.env.GEMINI_API_KEY) });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/check-routes') {
+    try {
+      const body = await readJsonBody(req);
+      const lat = Number(body.lat);
+      const lon = Number(body.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        return sendJson(res, 400, { error: 'Gyldige koordinater (lat, lon) er påkrævet.' });
+      }
+      const result = await checkRoutes(body);
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/analyze-plan') {
+    try {
+      const body = await readJsonBody(req);
+      const apiKey = req.headers['x-gemini-key'] || '';
+      const result = await analyzePlanWithGemini({ ...body, apiKey });
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message });
+    }
+  }
+
+  // Static files
+  let reqPath = url.pathname === '/' ? '/index.html' : url.pathname;
+  const safePath = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, '');
+  const filePath = path.join(__dirname, safePath);
+  if (!filePath.startsWith(__dirname) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    res.writeHead(404);
+    res.end('Not found');
+    return;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+  fs.createReadStream(filePath).pipe(res);
+});
+
+server.listen(PORT, () => {
+  console.log(`vejarb kører på http://localhost:${PORT}`);
+});

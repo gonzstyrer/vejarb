@@ -1,0 +1,598 @@
+// vejarb — Frontend app (virker både via server.js og direkte på GitHub Pages)
+
+const GEMINI_KEY_STORAGE = 'vejarb_gemini_key';
+const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.min.mjs';
+const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.worker.min.mjs';
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  lat: 56.691532,
+  lon: 9.920588,
+  drawMode: null, // 'closure' | 'detour' | null
+  closurePts: [],
+  detourPts: [],
+  hasServerApi: false,
+  hasServerGeminiKey: false,
+  lastResult: null,
+  imageBase64: null,
+  imageMime: null,
+  extractedText: '',
+  aiInfo: null,
+};
+
+// Leaflet map setup
+const map = L.map('map').setView([state.lat, state.lon], 15);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; OpenStreetMap',
+}).addTo(map);
+
+const layerCenter = L.layerGroup().addTo(map);
+const layerDraw = L.layerGroup().addTo(map);
+const layerStops = L.layerGroup().addTo(map);
+const layerRoutes = L.layerGroup().addTo(map);
+
+let centerMarker = null;
+
+function setCenter(lat, lon, pan = true) {
+  state.lat = Number(lat);
+  state.lon = Number(lon);
+  $('coords-input').value = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
+  layerCenter.clearLayers();
+  centerMarker = L.marker([state.lat, state.lon]).addTo(layerCenter).bindPopup('Vejarbejde lokation');
+  if (pan) map.setView([state.lat, state.lon], Math.max(map.getZoom(), 15));
+}
+
+function redrawUserLines() {
+  layerDraw.clearLayers();
+  if (state.closurePts.length === 1) {
+    L.circleMarker(state.closurePts[0], { radius: 6, color: '#dc2626', fillOpacity: 0.9 }).addTo(layerDraw);
+  } else if (state.closurePts.length > 1) {
+    L.polyline(state.closurePts, { color: '#dc2626', weight: 6, opacity: 0.9 }).addTo(layerDraw);
+  }
+  if (state.detourPts.length === 1) {
+    L.circleMarker(state.detourPts[0], { radius: 6, color: '#d97706', fillOpacity: 0.9 }).addTo(layerDraw);
+  } else if (state.detourPts.length > 1) {
+    L.polyline(state.detourPts, { color: '#d97706', weight: 5, dashArray: '8 6', opacity: 0.9 }).addTo(layerDraw);
+  }
+}
+
+function setDrawMode(mode) {
+  state.drawMode = state.drawMode === mode ? null : mode;
+  $('btn-draw-closure').classList.toggle('active', state.drawMode === 'closure');
+  $('btn-draw-detour').classList.toggle('active', state.drawMode === 'detour');
+  map.getContainer().style.cursor = state.drawMode ? 'crosshair' : '';
+}
+
+map.on('click', (e) => {
+  if (!state.drawMode) return;
+  const pt = [Number(e.latlng.lat.toFixed(6)), Number(e.latlng.lng.toFixed(6))];
+  if (state.drawMode === 'closure') {
+    state.closurePts.push(pt);
+    if (state.closurePts.length === 1) setCenter(pt[0], pt[1], false);
+  } else if (state.drawMode === 'detour') {
+    state.detourPts.push(pt);
+  }
+  redrawUserLines();
+});
+
+map.on('dblclick', (e) => {
+  if (state.drawMode) {
+    L.DomEvent.stopPropagation(e);
+    setDrawMode(null);
+  }
+});
+
+$('btn-draw-closure').addEventListener('click', () => setDrawMode('closure'));
+$('btn-draw-detour').addEventListener('click', () => setDrawMode('detour'));
+$('btn-clear-draw').addEventListener('click', () => {
+  state.closurePts = [];
+  state.detourPts = [];
+  setDrawMode(null);
+  redrawUserLines();
+});
+
+// Parse manual coordinate input
+$('coords-input').addEventListener('change', () => {
+  const m = $('coords-input').value.match(/(-?\d+[.,]\d+)\s*[,;\s]\s*(-?\d+[.,]\d+)/);
+  if (m) {
+    const lat = parseFloat(m[1].replace(',', '.'));
+    const lon = parseFloat(m[2].replace(',', '.'));
+    if (Number.isFinite(lat) && Number.isFinite(lon)) {
+      setCenter(lat, lon, true);
+    }
+  }
+});
+
+// DAWA address search
+async function searchAddress(query) {
+  const q = query.trim();
+  if (!q) return;
+  const res = await fetch(`https://api.dataforsyningen.dk/adresser?q=${encodeURIComponent(q)}&per_side=6`);
+  if (!res.ok) return;
+  const items = await res.json();
+  const box = $('address-suggestions');
+  box.innerHTML = '';
+  if (!items.length) {
+    box.classList.add('hidden');
+    return;
+  }
+  items.forEach((it) => {
+    const div = document.createElement('div');
+    div.className = 'suggestion-item';
+    div.textContent = it.adressebetegnelse;
+    div.addEventListener('click', () => {
+      $('address-input').value = it.adressebetegnelse;
+      box.classList.add('hidden');
+      const [lon, lat] = it.adgangsadresse.adgangspunkt.koordinater;
+      setCenter(lat, lon, true);
+    });
+    box.appendChild(div);
+  });
+  box.classList.remove('hidden');
+}
+
+$('btn-search-addr').addEventListener('click', () => searchAddress($('address-input').value));
+$('address-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    searchAddress($('address-input').value);
+  }
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.form-row')) $('address-suggestions').classList.add('hidden');
+});
+
+// Status helper
+function setStatus(msg, isError = false) {
+  const el = $('status-msg');
+  if (!msg) {
+    el.classList.add('hidden');
+    return;
+  }
+  el.textContent = msg;
+  el.classList.toggle('error', isError);
+  el.classList.remove('hidden');
+}
+
+// Extract Danish coordinates from raw text (e.g. 56.691532, 9.920588)
+function extractCoordsFromText(txt) {
+  const m = txt.match(/\b(5[4-8][.,]\d{4,7})\s*[,;\s]+\s*(?:[Ee]\s*)?([01]?\d[.,]\d{4,7})\b/);
+  if (!m) return null;
+  const lat = parseFloat(m[1].replace(',', '.'));
+  const lon = parseFloat(m[2].replace(',', '.'));
+  if (lat >= 54 && lat <= 58.5 && lon >= 7.5 && lon <= 15.5) return { lat, lon };
+  return null;
+}
+
+// Handle PDF or image upload
+async function handleFile(file) {
+  if (!file) return;
+  $('plan-filename').textContent = file.name;
+  $('dropzone-empty').classList.add('hidden');
+  $('dropzone-preview').classList.remove('hidden');
+  $('ai-box').classList.add('hidden');
+  state.extractedText = '';
+  state.aiInfo = null;
+
+  if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+    setStatus('Indlæser PDF-skilteplan...');
+    try {
+      const pdfjs = await import(PDFJS_CDN);
+      pdfjs.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+      const buf = await file.arrayBuffer();
+      const pdf = await pdfjs.getDocument({ data: buf }).promise;
+      const page = await pdf.getPage(1);
+      const viewport = page.getViewport({ scale: 1.5 });
+      const canvas = document.createElement('canvas');
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+      const dataUrl = canvas.toDataURL('image/png');
+      $('plan-preview-img').src = dataUrl;
+      state.imageBase64 = dataUrl.split(',')[1];
+      state.imageMime = 'image/png';
+
+      const textContent = await page.getTextContent();
+      state.extractedText = textContent.items.map((i) => i.str).join(' ');
+      const coords = extractCoordsFromText(state.extractedText);
+      if (coords) {
+        setCenter(coords.lat, coords.lon, true);
+        setStatus(`Koordinater fundet i PDF: ${coords.lat.toFixed(6)}, ${coords.lon.toFixed(6)}`);
+      } else {
+        setStatus('PDF indlæst. Angiv adresse/koordinater eller brug Gemini AI i Indstillinger.');
+      }
+    } catch (err) {
+      setStatus(`Kunne ikke læse PDF: ${err.message}`, true);
+      return;
+    }
+  } else {
+    const reader = new FileReader();
+    await new Promise((resolve) => {
+      reader.onload = () => {
+        const dataUrl = reader.result;
+        $('plan-preview-img').src = dataUrl;
+        state.imageBase64 = dataUrl.split(',')[1];
+        state.imageMime = file.type || 'image/png';
+        resolve();
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // Run AI analysis if key is available (server or localStorage)
+  const localKey = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
+  if (localKey || state.hasServerGeminiKey) {
+    await runAiAnalysis(localKey);
+  }
+}
+
+async function runAiAnalysis(localKey) {
+  const aiBox = $('ai-box');
+  aiBox.textContent = '🤖 Analyserer skilteplan med Gemini...';
+  aiBox.classList.remove('hidden');
+  try {
+    let info;
+    if (state.hasServerApi) {
+      const resp = await fetch('/api/analyze-plan', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(localKey ? { 'x-gemini-key': localKey } : {}),
+        },
+        body: JSON.stringify({
+          imageBase64: state.imageBase64,
+          mimeType: state.imageMime,
+          extractedText: state.extractedText,
+        }),
+      });
+      if (!resp.ok) throw new Error((await resp.json()).error || 'AI-fejl');
+      info = await resp.json();
+    } else {
+      info = await callGeminiDirect(localKey, state.imageBase64, state.imageMime, state.extractedText);
+    }
+
+    state.aiInfo = info;
+    if (Number.isFinite(info.lat) && Number.isFinite(info.lon)) {
+      setCenter(info.lat, info.lon, true);
+    } else if (info.address) {
+      $('address-input').value = info.address;
+      await searchAddress(info.address);
+    }
+    aiBox.innerHTML = `
+      <strong>🤖 AI-aflæsning (${info.title || 'Skilteplan'}):</strong><br/>
+      ${info.closedStreet ? `<b>Spærret vej:</b> ${info.closedStreet}<br/>` : ''}
+      ${info.closedDescription ? `<b>Strækning:</b> ${info.closedDescription}<br/>` : ''}
+      ${info.detourDescription ? `<b>Omkørsel:</b> ${info.detourDescription}<br/>` : ''}
+      ${info.blindVejInfo ? `<b>Blind vej:</b> ${info.blindVejInfo}` : ''}
+    `;
+    setStatus('Skilteplan aflæst. Tegn evt. den præcise spærrede strækning på kortet og klik "Tjek busruter".');
+  } catch (err) {
+    aiBox.textContent = `AI-analyse fejlede: ${err.message}`;
+  }
+}
+
+async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText) {
+  const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
+{"title":"","address":"","lat":null,"lon":null,"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
+${extractedText ? `PDF-tekst: ${extractedText.slice(0, 2500)}` : ''}`;
+  const resp = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mimeType, data: imageBase64 } }] }],
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
+      }),
+    }
+  );
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const data = await resp.json();
+  return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+}
+
+// Drag & drop events
+const dropzone = $('dropzone');
+dropzone.addEventListener('click', (e) => {
+  if (e.target.id === 'btn-clear-file') return;
+  $('file-input').click();
+});
+$('file-input').addEventListener('change', (e) => handleFile(e.target.files[0]));
+dropzone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  dropzone.classList.add('dragover');
+});
+dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+dropzone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropzone.classList.remove('dragover');
+  handleFile(e.dataTransfer.files[0]);
+});
+$('btn-clear-file').addEventListener('click', (e) => {
+  e.stopPropagation();
+  $('file-input').value = '';
+  $('dropzone-preview').classList.add('hidden');
+  $('dropzone-empty').classList.remove('hidden');
+  $('ai-box').classList.add('hidden');
+  state.imageBase64 = null;
+});
+
+// Direct browser HAFAS fallback (for GitHub Pages)
+async function callHafasDirect(svcReqL) {
+  const resp = await fetch('https://www.rejseplan.dk/gate', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      id: `vejarb_${Date.now().toString(36)}`,
+      ver: '1.96',
+      lang: 'da',
+      auth: { type: 'AID', aid: 'nextgen' },
+      client: { id: 'HAFAS', type: 'WEB', name: 'Rejseplan', l: 'vs_webapp' },
+      svcReqL,
+    }),
+  });
+  if (!resp.ok) throw new Error(`Rejseplanen HTTP ${resp.status}`);
+  return resp.json();
+}
+
+function decodePoly(str) {
+  let index = 0, lat = 0, lng = 0;
+  const coords = [];
+  while (index < str.length) {
+    let b, shift = 0, result = 0;
+    do { b = str.charCodeAt(index++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+    lat += result & 1 ? ~(result >> 1) : result >> 1;
+    shift = 0; result = 0;
+    do { b = str.charCodeAt(index++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+    lng += result & 1 ? ~(result >> 1) : result >> 1;
+    coords.push([lat / 1e5, lng / 1e5]);
+  }
+  return coords;
+}
+
+function toMetersXY(lat, lon, refLat) {
+  const ky = 111320;
+  const kx = 111320 * Math.cos((refLat * Math.PI) / 180);
+  return [lon * kx, lat * ky];
+}
+
+function minDistToTarget(poly, targetPts, refLat) {
+  let minD = Infinity;
+  const refPts = targetPts.length ? targetPts : [[state.lat, state.lon]];
+  for (const p of poly) {
+    const [px, py] = toMetersXY(p[0], p[1], refLat);
+    for (const q of refPts) {
+      const [qx, qy] = toMetersXY(q[0], q[1], refLat);
+      const d = Math.hypot(px - qx, py - qy);
+      if (d < minD) minD = d;
+    }
+  }
+  return Math.round(minD);
+}
+
+async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegments }) {
+  const locData = await callHafasDirect([
+    {
+      meth: 'LocGeoPos',
+      req: { ring: { cCrd: { x: Math.round(lon * 1e6), y: Math.round(lat * 1e6) }, maxDist: radius }, getStops: true, getPOIs: false, maxLoc: 25 },
+      id: '0',
+    },
+  ]);
+  const stops = (locData.svcResL?.[0]?.res?.locL || [])
+    .filter((s) => s && s.extId)
+    .map((s) => ({ name: s.name, extId: s.extId, lat: s.crd.y / 1e6, lon: s.crd.x / 1e6, dist: s.dist }));
+  if (!stops.length) return { stops: [], routes: [] };
+
+  const dates = ['20270112', '20270115', '20270117'];
+  const targetStops = stops.slice(0, 12);
+  const stbReqs = [];
+  for (const d of dates) {
+    for (const s of targetStops) {
+      stbReqs.push({ meth: 'StationBoard', req: { stbLoc: { extId: s.extId }, type: 'DEP', date: d, time: '053000', dur: 1140, maxJny: 100 }, id: `${d}_${s.extId}` });
+    }
+  }
+  const stbData = await callHafasDirect(stbReqs);
+  const routeMap = new Map();
+  (stbData.svcResL || []).forEach((res, idx) => {
+    const [, stopExtId] = stbReqs[idx].id.split('_');
+    const stopObj = targetStops.find((s) => s.extId === stopExtId);
+    const prods = res.res?.common?.prodL || [];
+    for (const j of res.res?.jnyL || []) {
+      const p = prods[j.prodX] || {};
+      const key = `${(p.name || 'Ukendt').trim()}|||${(j.dirTxt || '').trim()}`;
+      if (!routeMap.has(key)) {
+        routeMap.set(key, { lineName: (p.name || 'Ukendt').trim(), dirTxt: (j.dirTxt || '').trim(), sampleJid: j.jid, departures: new Map() });
+      }
+      if (stopObj && j.stbStop?.dTimeS) {
+        const entry = routeMap.get(key);
+        if (!entry.departures.has(stopObj.name)) entry.departures.set(stopObj.name, new Set());
+        const t = j.stbStop.dTimeS;
+        entry.departures.get(stopObj.name).add(`${t.slice(0, 2)}:${t.slice(2, 4)}`);
+      }
+    }
+  });
+  const entries = [...routeMap.values()];
+  const jnyData = entries.length
+    ? await callHafasDirect(entries.map((r, i) => ({ meth: 'JourneyDetails', req: { jid: r.sampleJid, getPolyline: true }, id: String(i) })))
+    : { svcResL: [] };
+
+  const routes = (jnyData.svcResL || []).map((res, i) => {
+    const r = entries[i];
+    const locs = res.res?.common?.locL || [];
+    const enc = res.res?.common?.polyL?.[0]?.crdEncYX;
+    const fullPoly = enc ? decodePoly(enc) : [];
+    const localPoly = fullPoly.filter(([lt, ln]) => Math.hypot(...toMetersXY(lt - lat, ln - lon, lat)) < 4000);
+    const minDistClosure = minDistToTarget(fullPoly, closedSegment, lat);
+    const minDistDetour = detourSegments.length ? minDistToTarget(fullPoly, detourSegments[0], lat) : null;
+    const impact = minDistClosure <= 45 ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
+    const stopNames = (res.res?.journey?.stopL || []).map((s) => locs[s.locX]?.name).filter(Boolean);
+    const depObj = {};
+    for (const [k, v] of r.departures) depObj[k] = [...v].sort();
+    return { lineName: r.lineName, dirTxt: r.dirTxt, impact, minDistClosure, minDistDetour, contextStops: stopNames.slice(0, 8), departures: depObj, localPoly };
+  });
+  const order = { direct: 0, indirect: 1, unaffected: 2 };
+  routes.sort((a, b) => order[a.impact] - order[b.impact] || a.minDistClosure - b.minDistClosure);
+  return { stops, routes };
+}
+
+// Run check
+$('btn-check').addEventListener('click', async () => {
+  setDrawMode(null);
+  const btn = $('btn-check');
+  btn.disabled = true;
+  setStatus('Henter stoppesteder, skoledags-afgange og rutegeometri fra Rejseplanen...');
+
+  try {
+    const payload = {
+      lat: state.lat,
+      lon: state.lon,
+      radius: Number($('radius-select').value),
+      closedSegment: state.closurePts,
+      detourSegments: state.detourPts.length ? [state.detourPts] : [],
+    };
+
+    let data;
+    if (state.hasServerApi) {
+      const resp = await fetch('/api/check-routes', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Fejl ved rutetjek');
+    } else {
+      data = await checkRoutesDirect(payload);
+    }
+
+    state.lastResult = data;
+    renderResults(data);
+    setStatus(`Tjek fuldført: ${data.stops.length} stoppesteder og ${data.routes.length} ruter/retninger analyseret.`);
+  } catch (err) {
+    setStatus(`Fejl: ${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function renderResults(data) {
+  layerStops.clearLayers();
+  layerRoutes.clearLayers();
+
+  data.stops.forEach((s) => {
+    L.circleMarker([s.lat, s.lon], {
+      radius: 6,
+      color: '#1d4ed8',
+      fillColor: '#3b82f6',
+      fillOpacity: 0.9,
+      weight: 2,
+    })
+      .addTo(layerStops)
+      .bindPopup(`<b>${s.name}</b><br/>Afstand: ${s.dist} m`);
+  });
+
+  const colors = { direct: '#dc2626', indirect: '#d97706', unaffected: '#15803d' };
+  const labels = { direct: 'Direkte berørt', indirect: 'Indirekte / nærhed', unaffected: 'Ikke berørt' };
+
+  const routeLayers = [];
+  // Draw unaffected first so direct routes appear on top
+  [...data.routes].reverse().forEach((r) => {
+    if (r.localPoly?.length > 1) {
+      const poly = L.polyline(r.localPoly, {
+        color: colors[r.impact],
+        weight: r.impact === 'direct' ? 5 : 3,
+        opacity: r.impact === 'unaffected' ? 0.45 : 0.85,
+      })
+        .addTo(layerRoutes)
+        .bindPopup(`<b>${r.lineName}</b> → ${r.dirTxt}<br/>Status: ${labels[r.impact]} (${r.minDistClosure} m)`);
+      routeLayers.push({ route: r, poly });
+    }
+  });
+
+  const counts = { direct: 0, indirect: 0, unaffected: 0 };
+  data.routes.forEach((r) => counts[r.impact]++);
+
+  $('results-summary').innerHTML = `
+    <div class="summary-pill direct"><strong>${counts.direct}</strong>Direkte berørt</div>
+    <div class="summary-pill indirect"><strong>${counts.indirect}</strong>Indirekte / nær</div>
+    <div class="summary-pill unaffected"><strong>${counts.unaffected}</strong>Ikke berørt</div>
+  `;
+
+  const list = $('results-list');
+  list.innerHTML = '';
+
+  if (!data.routes.length) {
+    list.innerHTML = '<p class="muted">Ingen faste busruter fundet inden for søgeradius.</p>';
+  }
+
+  data.routes.forEach((r) => {
+    const item = document.createElement('div');
+    item.className = `route-item ${r.impact}`;
+    const depsHtml = Object.entries(r.departures || {})
+      .map(([stop, times]) => `<div><b>${stop}:</b> ${times.slice(0, 10).join(', ')}${times.length > 10 ? ' …' : ''}</div>`)
+      .join('');
+
+    item.innerHTML = `
+      <div class="route-top">
+        <span class="route-name">${r.lineName} → ${r.dirTxt}</span>
+        <span class="badge ${r.impact}">${labels[r.impact]} (${r.minDistClosure} m)</span>
+      </div>
+      <div class="route-stops">${r.contextStops.join(' → ')}</div>
+      ${depsHtml ? `<div class="route-deps">${depsHtml}</div>` : ''}
+    `;
+    item.addEventListener('click', () => {
+      const match = routeLayers.find((x) => x.route === r);
+      if (match) {
+        map.fitBounds(match.poly.getBounds(), { padding: [40, 40] });
+        match.poly.openPopup();
+      }
+    });
+    list.appendChild(item);
+  });
+
+  $('results-card').classList.remove('hidden');
+}
+
+// Copy report
+$('btn-copy-report').addEventListener('click', async () => {
+  if (!state.lastResult) return;
+  const labels = { direct: 'DIREKTE BERØRT', indirect: 'INDIREKTE / NÆR', unaffected: 'IKKE BERØRT' };
+  const lines = [
+    `Vejarbejde rutetjek (${state.lat.toFixed(6)}, ${state.lon.toFixed(6)})`,
+    state.aiInfo?.closedDescription ? `Spærring: ${state.aiInfo.closedDescription}` : '',
+    '',
+    ...state.lastResult.routes.map(
+      (r) => `- [${labels[r.impact]}] ${r.lineName} → ${r.dirTxt} (afstand: ${r.minDistClosure} m)`
+    ),
+  ].filter((x) => x !== null);
+  await navigator.clipboard.writeText(lines.join('\n'));
+  setStatus('Rapport kopieret til udklipsholder.');
+});
+
+// Settings modal
+$('btn-settings').addEventListener('click', () => {
+  $('gemini-key-input').value = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
+  $('settings-dialog').showModal();
+});
+$('btn-save-settings').addEventListener('click', () => {
+  const val = $('gemini-key-input').value.trim();
+  if (val) localStorage.setItem(GEMINI_KEY_STORAGE, val);
+  else localStorage.removeItem(GEMINI_KEY_STORAGE);
+  $('settings-dialog').close();
+});
+
+// Init: check if local server API is running
+(async () => {
+  setCenter(state.lat, state.lon, true);
+  try {
+    const resp = await fetch('/api/config');
+    if (resp.ok) {
+      const cfg = await resp.json();
+      state.hasServerApi = true;
+      state.hasServerGeminiKey = Boolean(cfg.hasServerGeminiKey);
+    }
+  } catch {
+    state.hasServerApi = false;
+  }
+})();

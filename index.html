@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="da">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vejarbejde &amp; Busruter — Tjek skilteplan mod Rejseplanen</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      crossorigin=""
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">🚧</span>
+          <div>
+            <h1>Vejarbejde &amp; Busruter</h1>
+            <p class="subtitle">Træk en skilteplan (PDF eller billede) ind og tjek påvirkning af busruter via Rejseplanen</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-settings" class="btn btn-ghost" type="button">⚙️ Indstillinger</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="panel-left">
+        <!-- Step 1: Upload -->
+        <div class="card">
+          <div class="card-header">
+            <span class="step-badge">1</span>
+            <h2>Upload skilteplan (PDF eller billede)</h2>
+          </div>
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Træk PDF eller billede hertil">
+            <input id="file-input" type="file" accept="application/pdf,image/*" hidden />
+            <div id="dropzone-empty" class="dropzone-empty">
+              <div class="drop-icon">📄</div>
+              <p><strong>Træk PDF eller billede hertil</strong></p>
+              <p class="muted">eller klik for at vælge fil (fx fra skilteplanen.dk)</p>
+            </div>
+            <div id="dropzone-preview" class="dropzone-preview hidden">
+              <img id="plan-preview-img" alt="Forhåndsvisning af skilteplan" />
+              <div class="preview-meta">
+                <span id="plan-filename" class="filename"></span>
+                <button id="btn-clear-file" class="btn btn-small btn-ghost" type="button">Fjern</button>
+              </div>
+            </div>
+          </div>
+          <div id="ai-box" class="ai-box hidden"></div>
+        </div>
+
+        <!-- Step 2: Location & drawing -->
+        <div class="card">
+          <div class="card-header">
+            <span class="step-badge">2</span>
+            <h2>Lokation &amp; spærret strækning</h2>
+          </div>
+
+          <div class="form-row">
+            <label for="address-input">Søg adresse eller vej (DK)</label>
+            <div class="input-group">
+              <input id="address-input" type="text" placeholder="Fx Tingvej 4, 9500 Hobro" autocomplete="off" />
+              <button id="btn-search-addr" class="btn btn-secondary" type="button">Find</button>
+            </div>
+            <div id="address-suggestions" class="suggestions hidden"></div>
+          </div>
+
+          <div class="form-row two-col">
+            <div>
+              <label for="coords-input">Koordinater (lat, lon)</label>
+              <input id="coords-input" type="text" placeholder="56.691532, 9.920588" />
+            </div>
+            <div>
+              <label for="radius-select">Søgeradius</label>
+              <select id="radius-select">
+                <option value="1500">1,5 km</option>
+                <option value="2500" selected>2,5 km</option>
+                <option value="4000">4,0 km</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="draw-toolbar">
+            <button id="btn-draw-closure" class="btn btn-outline" type="button">
+              🔴 Tegn spærret strækning på kort
+            </button>
+            <button id="btn-draw-detour" class="btn btn-outline" type="button">
+              🟡 Tegn omkørsel (valgfri)
+            </button>
+            <button id="btn-clear-draw" class="btn btn-small btn-ghost" type="button">Nulstil linjer</button>
+          </div>
+          <p id="draw-hint" class="hint muted">
+            Tip: Klik på kortet for at afsætte punkter langs den spærrede vejstrækning (dobbeltklik for at afslutte). Uden tegnet linje tjekkes der omkring punktet.
+          </p>
+
+          <button id="btn-check" class="btn btn-primary btn-full" type="button">
+            🔍 Tjek busruter mod Rejseplanen
+          </button>
+          <div id="status-msg" class="status-msg hidden"></div>
+        </div>
+
+        <!-- Step 3: Results -->
+        <div id="results-card" class="card hidden">
+          <div class="card-header between">
+            <div class="row-gap">
+              <span class="step-badge">3</span>
+              <h2>Resultat af rutetjek</h2>
+            </div>
+            <button id="btn-copy-report" class="btn btn-small btn-secondary" type="button">📋 Kopiér rapport</button>
+          </div>
+          <div id="results-summary" class="results-summary"></div>
+          <div id="results-list" class="results-list"></div>
+        </div>
+      </section>
+
+      <section class="panel-right">
+        <div id="map" class="map-container"></div>
+        <div class="map-legend">
+          <span><i class="dot red"></i> Spærret strækning</span>
+          <span><i class="dot yellow"></i> Omkørsel / indirekte</span>
+          <span><i class="dot green"></i> Ikke berørt</span>
+          <span><i class="dot blue"></i> Busstoppested</span>
+        </div>
+      </section>
+    </main>
+
+    <!-- Settings Modal -->
+    <dialog id="settings-dialog" class="modal">
+      <form method="dialog" class="modal-card">
+        <h3>Indstillinger</h3>
+        <p class="muted">
+          Hvis du indtaster en gratis <strong>Gemini API-nøgle</strong>, kan appen automatisk aflæse koordinater, vejnavne og afspærring direkte fra uploadede billeder og PDF-skilteplaner. Nøglen gemmes kun lokalt i din browser.
+        </p>
+        <div class="form-row">
+          <label for="gemini-key-input">Gemini API-nøgle (valgfri)</label>
+          <input id="gemini-key-input" type="password" placeholder="AIza..." />
+        </div>
+        <div class="modal-actions">
+          <button id="btn-save-settings" class="btn btn-primary" type="button">Gem</button>
+          <button class="btn btn-ghost" value="cancel">Luk</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
