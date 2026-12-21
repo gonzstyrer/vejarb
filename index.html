@@ -51,6 +51,28 @@
             </div>
           </div>
           <div id="ai-box" class="ai-box hidden"></div>
+
+          <details class="copilot-bridge">
+            <summary>💼 Brug M365 Copilot (uden API-nøgle)</summary>
+            <div class="copilot-bridge-body">
+              <p class="muted">
+                Upload skilteplanen i <strong>M365 Copilot</strong>, kopiér prompten herunder, og indsæt Copilots svar:
+              </p>
+              <div class="copilot-actions">
+                <button id="btn-copy-copilot-prompt" class="btn btn-small btn-secondary" type="button">
+                  📋 Kopiér prompt til M365 Copilot
+                </button>
+              </div>
+              <textarea
+                id="copilot-paste-input"
+                rows="3"
+                placeholder='Indsæt svaret fra M365 Copilot her (JSON eller tekst med koordinater)...'
+              ></textarea>
+              <button id="btn-apply-copilot" class="btn btn-small btn-primary" type="button">
+                Indlæs Copilot-svar
+              </button>
+            </div>
+          </details>
         </div>
 
         <!-- Step 2: Location & drawing -->

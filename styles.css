@@ -233,6 +233,38 @@ body {
   font-size: 0.84rem;
 }
 
+.copilot-bridge {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fafbfd;
+  padding: 8px 10px;
+  font-size: 0.84rem;
+}
+
+.copilot-bridge summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.copilot-bridge-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.copilot-bridge textarea {
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  resize: vertical;
+}
+
 .form-row {
   margin-bottom: 12px;
   position: relative;

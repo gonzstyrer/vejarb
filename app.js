@@ -254,24 +254,83 @@ async function runAiAnalysis(localKey) {
     }
 
     state.aiInfo = info;
+    renderAiBox(info, '🤖 AI-aflæsning');
     if (Number.isFinite(info.lat) && Number.isFinite(info.lon)) {
       setCenter(info.lat, info.lon, true);
     } else if (info.address) {
       $('address-input').value = info.address;
       await searchAddress(info.address);
     }
-    aiBox.innerHTML = `
-      <strong>🤖 AI-aflæsning (${info.title || 'Skilteplan'}):</strong><br/>
-      ${info.closedStreet ? `<b>Spærret vej:</b> ${info.closedStreet}<br/>` : ''}
-      ${info.closedDescription ? `<b>Strækning:</b> ${info.closedDescription}<br/>` : ''}
-      ${info.detourDescription ? `<b>Omkørsel:</b> ${info.detourDescription}<br/>` : ''}
-      ${info.blindVejInfo ? `<b>Blind vej:</b> ${info.blindVejInfo}` : ''}
-    `;
     setStatus('Skilteplan aflæst. Tegn evt. den præcise spærrede strækning på kortet og klik "Tjek busruter".');
   } catch (err) {
     aiBox.textContent = `AI-analyse fejlede: ${err.message}`;
   }
 }
+
+function renderAiBox(info, labelPrefix) {
+  const aiBox = $('ai-box');
+  aiBox.innerHTML = `
+    <strong>${labelPrefix} (${info.title || 'Skilteplan'}):</strong><br/>
+    ${info.closedStreet ? `<b>Spærret vej:</b> ${info.closedStreet}<br/>` : ''}
+    ${info.closedDescription ? `<b>Strækning:</b> ${info.closedDescription}<br/>` : ''}
+    ${info.detourDescription ? `<b>Omkørsel:</b> ${info.detourDescription}<br/>` : ''}
+    ${info.blindVejInfo ? `<b>Blind vej:</b> ${info.blindVejInfo}` : ''}
+  `;
+  aiBox.classList.remove('hidden');
+}
+
+const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JSON-kodeblok i dette format (ingen ekstra forklaring):
+\`\`\`json
+{
+  "title": "projektnavn",
+  "address": "vejnavn + husnr + postnr + by",
+  "lat": 56.000000,
+  "lon": 9.000000,
+  "closedStreet": "navn på spærret vej",
+  "closedDescription": "præcis strækning der er fysisk spærret (fra-til)",
+  "detourDescription": "gul omkørsel hvis vist, ellers tom streng",
+  "blindVejInfo": "hvor der er skiltet med blind vej"
+}
+\`\`\``;
+
+$('btn-copy-copilot-prompt').addEventListener('click', async () => {
+  await navigator.clipboard.writeText(COPILOT_PROMPT);
+  setStatus('Prompt kopieret! Indsæt den i M365 Copilot sammen med din skilteplan.');
+});
+
+async function applyCopilotText(raw) {
+  const txt = raw.trim();
+  if (!txt) return;
+  let info = null;
+  const jsonMatch = txt.match(/\{[\s\S]*\}/);
+  if (jsonMatch) {
+    try {
+      info = JSON.parse(jsonMatch[0]);
+    } catch {}
+  }
+  if (!info) {
+    const coords = extractCoordsFromText(txt);
+    if (!coords) {
+      setStatus('Kunne ikke finde JSON eller GPS-koordinater i teksten fra Copilot.', true);
+      return;
+    }
+    info = { title: 'M365 Copilot', lat: coords.lat, lon: coords.lon, closedDescription: txt.slice(0, 200) };
+  }
+  state.aiInfo = info;
+  renderAiBox(info, '💼 M365 Copilot');
+  if (Number.isFinite(Number(info.lat)) && Number.isFinite(Number(info.lon))) {
+    setCenter(Number(info.lat), Number(info.lon), true);
+  } else if (info.address) {
+    $('address-input').value = info.address;
+    await searchAddress(info.address);
+  }
+  setStatus('Copilot-svar indlæst. Tegn den spærrede strækning på kortet og klik "Tjek busruter".');
+}
+
+$('btn-apply-copilot').addEventListener('click', () => applyCopilotText($('copilot-paste-input').value));
+$('copilot-paste-input').addEventListener('paste', () => {
+  setTimeout(() => applyCopilotText($('copilot-paste-input').value), 50);
+});
 
 async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText) {
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
