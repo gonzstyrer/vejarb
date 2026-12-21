@@ -181,24 +181,36 @@ function minDistBetweenPolylines(polyA, polyB, refLat) {
 }
 
 function getDefaultCheckDates() {
-  // Use fixed upcoming non-holiday school-week dates (Tue, Fri, Sun) in Jan/Feb/May/Oct
-  // or next Tuesday/Friday/Sunday outside Jul & late Dec
+  // Brug alle 7 ugedage (man-søn) i en almindelig uge uden for sommerferie (juli) og juleferie (sidst i dec)
   const now = new Date();
   const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   if ((base.getMonth() === 11 && base.getDate() >= 19) || base.getMonth() === 6) {
     base.setFullYear(base.getMonth() === 11 ? base.getFullYear() + 1 : base.getFullYear());
     base.setMonth(base.getMonth() === 11 ? 0 : 7);
-    base.setDate(12);
+    base.setDate(11);
   }
+  // Find næste mandag og tag alle 7 dage (man-søn)
+  const diffToMon = (1 - base.getDay() + 7) % 7 || 7;
+  base.setDate(base.getDate() + diffToMon);
   const fmt = (d) =>
     `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-  const findNextDow = (dow) => {
+  const days = [];
+  for (let i = 0; i < 7; i++) {
     const d = new Date(base);
-    const diff = (dow - d.getDay() + 7) % 7 || 7;
-    d.setDate(d.getDate() + diff);
-    return fmt(d);
-  };
-  return [findNextDow(2), findNextDow(5), findNextDow(0)]; // Tue, Fri, Sun
+    d.setDate(base.getDate() + i);
+    days.push(fmt(d));
+  }
+  return days;
+}
+
+async function callHafasBatched(reqs, batchSize = 30) {
+  const allRes = [];
+  for (let i = 0; i < reqs.length; i += batchSize) {
+    const chunk = reqs.slice(i, i + batchSize);
+    const data = await callHafasGate(chunk);
+    allRes.push(...(data.svcResL || []));
+  }
+  return allRes;
 }
 
 async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detourSegments = [], dates }) {
@@ -243,10 +255,10 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detour
     }
   }
 
-  const stbData = await callHafasGate(stbReqs);
+  const stbResL = await callHafasBatched(stbReqs);
   const routeMap = new Map();
 
-  (stbData.svcResL || []).forEach((res, idx) => {
+  stbResL.forEach((res, idx) => {
     const reqId = stbReqs[idx].id;
     const [dateStr, stopExtId] = reqId.split('_');
     const stopObj = targetStops.find((s) => s.extId === stopExtId);

@@ -431,6 +431,37 @@ function minDistToTarget(poly, targetPts, refLat) {
   return Math.round(minD);
 }
 
+function getDefaultCheckDates() {
+  const now = new Date();
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if ((base.getMonth() === 11 && base.getDate() >= 19) || base.getMonth() === 6) {
+    base.setFullYear(base.getMonth() === 11 ? base.getFullYear() + 1 : base.getFullYear());
+    base.setMonth(base.getMonth() === 11 ? 0 : 7);
+    base.setDate(11);
+  }
+  const diffToMon = (1 - base.getDay() + 7) % 7 || 7;
+  base.setDate(base.getDate() + diffToMon);
+  const fmt = (d) =>
+    `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const days = [];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(base);
+    d.setDate(base.getDate() + i);
+    days.push(fmt(d));
+  }
+  return days;
+}
+
+async function callHafasBatched(reqs, batchSize = 30) {
+  const allRes = [];
+  for (let i = 0; i < reqs.length; i += batchSize) {
+    const chunk = reqs.slice(i, i + batchSize);
+    const data = await callHafasDirect(chunk);
+    allRes.push(...(data.svcResL || []));
+  }
+  return allRes;
+}
+
 async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegments }) {
   const locData = await callHafasDirect([
     {
@@ -444,7 +475,7 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
     .map((s) => ({ name: s.name, extId: s.extId, lat: s.crd.y / 1e6, lon: s.crd.x / 1e6, dist: s.dist }));
   if (!stops.length) return { stops: [], routes: [] };
 
-  const dates = ['20270112', '20270115', '20270117'];
+  const dates = getDefaultCheckDates();
   const targetStops = stops.slice(0, 12);
   const stbReqs = [];
   for (const d of dates) {
@@ -452,9 +483,9 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
       stbReqs.push({ meth: 'StationBoard', req: { stbLoc: { extId: s.extId }, type: 'DEP', date: d, time: '053000', dur: 1140, maxJny: 100 }, id: `${d}_${s.extId}` });
     }
   }
-  const stbData = await callHafasDirect(stbReqs);
+  const stbResL = await callHafasBatched(stbReqs);
   const routeMap = new Map();
-  (stbData.svcResL || []).forEach((res, idx) => {
+  stbResL.forEach((res, idx) => {
     const [, stopExtId] = stbReqs[idx].id.split('_');
     const stopObj = targetStops.find((s) => s.extId === stopExtId);
     const prods = res.res?.common?.prodL || [];
