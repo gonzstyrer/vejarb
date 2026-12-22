@@ -162,36 +162,64 @@ async function geocodeAddressNominatim(query) {
   return null;
 }
 
-async function geocodeIntersectionOSM(roadA, roadB, cityHint = '') {
-  const anchorQuery = cityHint || `${roadA}, Danmark`;
-  const anchor = (await geocodeAddressNominatim(anchorQuery)) || (await geocodeAddressPhoton(anchorQuery));
-  if (!anchor) return null;
-
-  const esc = (s) => s.replace(/["\\]/g, '').trim();
-  const overpassQuery = `[out:json][timeout:7];way(around:6000,${anchor.lat},${anchor.lon})["name"~"^${esc(roadA)}$",i]->.a;way(around:6000,${anchor.lat},${anchor.lon})["name"~"^${esc(roadB)}$",i]->.b;node(w.a)(w.b);out body;`;
+async function fetchNominatimRoadPoints(query) {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7500);
-    const res = await fetch('https://overpass-api.de/api/interpreter', {
-      method: 'POST',
-      headers: { accept: 'application/json' },
-      body: `data=${encodeURIComponent(overpassQuery)}`,
-      signal: controller.signal,
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&polygon_geojson=1&limit=10&q=${encodeURIComponent(query)}`,
+      { headers: { accept: 'application/json' } }
+    );
+    if (!res.ok) return [];
+    const items = await res.json();
+    const pts = [];
+    const collect = (c) => {
+      if (!Array.isArray(c)) return;
+      if (typeof c[0] === 'number' && typeof c[1] === 'number') {
+        pts.push([c[1], c[0]]);
+      } else {
+        c.forEach(collect);
+      }
+    };
+    items.forEach((it) => {
+      if (it.geojson?.coordinates) collect(it.geojson.coordinates);
+      else if (Number.isFinite(Number(it.lat)) && Number.isFinite(Number(it.lon))) {
+        pts.push([Number(it.lat), Number(it.lon)]);
+      }
     });
-    clearTimeout(timer);
-    if (res.ok) {
-      const data = await res.json();
-      const node = (data.elements || []).find((e) => Number.isFinite(e.lat) && Number.isFinite(e.lon));
-      if (node) {
-        return {
-          lat: node.lat,
-          lon: node.lon,
-          label: `${roadA} & ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
-        };
+    return pts;
+  } catch {
+    return [];
+  }
+}
+
+async function geocodeIntersectionOSM(roadA, roadB, cityHint = '') {
+  const qA = cityHint ? `${roadA}, ${cityHint}` : `${roadA}, Danmark`;
+  const qB = cityHint ? `${roadB}, ${cityHint}` : `${roadB}, Danmark`;
+  const [ptsA, ptsB] = await Promise.all([
+    fetchNominatimRoadPoints(qA),
+    fetchNominatimRoadPoints(qB),
+  ]);
+  if (!ptsA.length || !ptsB.length) return null;
+
+  let bestA = null;
+  let bestDist2 = Infinity;
+  const cosLat = Math.cos((ptsA[0][0] * Math.PI) / 180);
+  for (const a of ptsA) {
+    for (const b of ptsB) {
+      const dy = (a[0] - b[0]) * 111320;
+      const dx = (a[1] - b[1]) * 111320 * cosLat;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestDist2) {
+        bestDist2 = d2;
+        bestA = a;
       }
     }
-  } catch {}
-  return null;
+  }
+  if (!bestA || bestDist2 > 1000 * 1000) return null;
+  return {
+    lat: bestA[0],
+    lon: bestA[1],
+    label: `${roadA} & ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
+  };
 }
 
 async function geocodeSingleQuery(q, cityPart = '') {
