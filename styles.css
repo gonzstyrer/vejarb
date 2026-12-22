@@ -233,6 +233,51 @@ body {
   font-size: 0.84rem;
 }
 
+.ai-learn-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-learn-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.ai-learn-row input {
+  flex: 1;
+  font-size: 0.82rem;
+  padding: 6px 8px;
+}
+
+.ai-learn-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-learn-meta .muted {
+  font-size: 0.76rem;
+}
+
+.btn-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--primary);
+  font-size: 0.76rem;
+  cursor: pointer;
+  text-decoration: underline;
+  white-space: nowrap;
+}
+
 .copilot-bridge {
   margin-top: 10px;
   border: 1px solid var(--border);

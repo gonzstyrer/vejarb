@@ -1,6 +1,8 @@
 // vejarb — Frontend app (virker både via server.js og direkte på GitHub Pages)
 
 const GEMINI_KEY_STORAGE = 'vejarb_gemini_key';
+const AI_LESSONS_STORAGE = 'vejarb_ai_lessons_v1';
+const MAX_AI_LESSONS = 20;
 const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.min.mjs';
 const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.worker.min.mjs';
 
@@ -18,6 +20,7 @@ const state = {
   imageBase64: null,
   imageMime: null,
   extractedText: '',
+  pdfCoords: null,
   aiInfo: null,
 };
 
@@ -40,7 +43,15 @@ function setCenter(lat, lon, pan = true) {
   state.lon = Number(lon);
   $('coords-input').value = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
   layerCenter.clearLayers();
-  centerMarker = L.marker([state.lat, state.lon]).addTo(layerCenter).bindPopup('Vejarbejde lokation');
+  centerMarker = L.marker([state.lat, state.lon], { draggable: true })
+    .addTo(layerCenter)
+    .bindPopup('Vejarbejde lokation (kan trækkes)');
+  centerMarker.on('dragend', () => {
+    const pos = centerMarker.getLatLng();
+    state.lat = Number(pos.lat.toFixed(6));
+    state.lon = Number(pos.lng.toFixed(6));
+    $('coords-input').value = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
+  });
   if (pan) map.setView([state.lat, state.lon], Math.max(map.getZoom(), 15));
 }
 
@@ -104,6 +115,30 @@ $('coords-input').addEventListener('change', () => {
     }
   }
 });
+
+async function geocodeAddressDAWA(query) {
+  const q = (query || '').trim();
+  if (!q) return null;
+  for (const endpoint of ['adresser', 'adgangsadresser']) {
+    try {
+      const res = await fetch(`https://api.dataforsyningen.dk/${endpoint}?q=${encodeURIComponent(q)}&per_side=1`);
+      if (!res.ok) continue;
+      const items = await res.json();
+      if (items.length) {
+        const it = items[0];
+        const coords = it.adgangsadresse?.adgangspunkt?.koordinater || it.adgangspunkt?.koordinater;
+        if (Array.isArray(coords) && coords.length >= 2) {
+          return {
+            lat: coords[1],
+            lon: coords[0],
+            label: it.adressebetegnelse || q,
+          };
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
 
 // DAWA address search
 async function searchAddress(query) {
@@ -173,7 +208,9 @@ async function handleFile(file) {
   $('dropzone-empty').classList.add('hidden');
   $('dropzone-preview').classList.remove('hidden');
   $('ai-box').classList.add('hidden');
+  $('ai-learn-box').classList.add('hidden');
   state.extractedText = '';
+  state.pdfCoords = null;
   state.aiInfo = null;
 
   if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
@@ -200,6 +237,7 @@ async function handleFile(file) {
       state.extractedText = textContent.items.map((i) => i.str).join(' ');
       const coords = extractCoordsFromText(state.extractedText);
       if (coords) {
+        state.pdfCoords = coords;
         setCenter(coords.lat, coords.lon, true);
         setStatus(`Koordinater fundet i PDF: ${coords.lat.toFixed(6)}, ${coords.lon.toFixed(6)}`);
       } else {
@@ -286,13 +324,28 @@ async function runAiAnalysis(localKey) {
 
     state.aiInfo = info;
     renderAiBox(info, '🤖 AI-aflæsning');
-    if (Number.isFinite(info.lat) && Number.isFinite(info.lon)) {
-      setCenter(info.lat, info.lon, true);
-    } else if (info.address) {
-      $('address-input').value = info.address;
-      await searchAddress(info.address);
+    let locatedVia = '';
+    if (state.pdfCoords) {
+      setCenter(state.pdfCoords.lat, state.pdfCoords.lon, true);
+      locatedVia = 'PDF-koordinater';
+    } else {
+      const addrQuery = info.address || info.closedStreet || '';
+      if (addrQuery) $('address-input').value = addrQuery;
+      const dawaHit = addrQuery ? await geocodeAddressDAWA(addrQuery) : null;
+      if (dawaHit) {
+        $('address-input').value = dawaHit.label;
+        setCenter(dawaHit.lat, dawaHit.lon, true);
+        locatedVia = `DAWA (${dawaHit.label})`;
+      } else if (Number.isFinite(info.lat) && Number.isFinite(info.lon)) {
+        setCenter(info.lat, info.lon, true);
+        locatedVia = 'AI-koordinater (tjek punktet på kortet)';
+      } else if (addrQuery) {
+        await searchAddress(addrQuery);
+      }
     }
-    setStatus('Skilteplan aflæst. Tegn evt. den præcise spærrede strækning på kortet og klik "Tjek busruter".');
+    setStatus(
+      `Skilteplan aflæst${locatedVia ? ` — punkt sat via ${locatedVia}` : ''}. Ret evt. punktet eller tegn strækning og klik "Tjek busruter".`
+    );
   } catch (err) {
     const overloadHint = /503|timeout/i.test(err.message)
       ? ' — Google Gemini er midlertidigt overbelastet. Prøv igen om lidt, eller brug M365 Copilot / adressesøgning.'
@@ -301,17 +354,84 @@ async function runAiAnalysis(localKey) {
   }
 }
 
+function loadAiLessons() {
+  try {
+    const raw = localStorage.getItem(AI_LESSONS_STORAGE);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAiLessons(list) {
+  localStorage.setItem(AI_LESSONS_STORAGE, JSON.stringify(list.slice(0, MAX_AI_LESSONS)));
+  updateLessonUi();
+}
+
+function updateLessonUi() {
+  const list = loadAiLessons();
+  const countEl = $('ai-lesson-count');
+  const clearEl = $('btn-clear-lessons');
+  if (countEl) countEl.textContent = String(list.length);
+  if (clearEl) clearEl.classList.toggle('hidden', list.length === 0);
+}
+
+function getAiLessonsPromptBlock() {
+  const list = loadAiLessons();
+  if (!list.length) return '';
+  const lines = list.map((it, idx) => {
+    const parts = [];
+    if (it.aiAddress || it.aiClosedStreet) parts.push(`AI gættede: "${it.aiAddress || it.aiClosedStreet}"`);
+    if (it.correctAddress) parts.push(`Rigtig adresse: "${it.correctAddress}"`);
+    else if (Number.isFinite(it.correctLat) && Number.isFinite(it.correctLon)) {
+      parts.push(`Rigtigt punkt: ${it.correctLat}, ${it.correctLon}`);
+    }
+    if (it.note) parts.push(`Regel: ${it.note}`);
+    return `${idx + 1}. ${parts.join(' -> ')}`;
+  });
+  return `\nTidligere rettelser/regler fra brugeren (lær af disse):\n${lines.join('\n')}`;
+}
+
 function renderAiBox(info, labelPrefix) {
   const aiBox = $('ai-box');
   aiBox.innerHTML = `
     <strong>${labelPrefix} (${info.title || 'Skilteplan'}):</strong><br/>
+    ${info.address ? `<b>Adresse:</b> ${info.address}<br/>` : ''}
     ${info.closedStreet ? `<b>Spærret vej:</b> ${info.closedStreet}<br/>` : ''}
     ${info.closedDescription ? `<b>Strækning:</b> ${info.closedDescription}<br/>` : ''}
     ${info.detourDescription ? `<b>Omkørsel:</b> ${info.detourDescription}<br/>` : ''}
     ${info.blindVejInfo ? `<b>Blind vej:</b> ${info.blindVejInfo}` : ''}
   `;
   aiBox.classList.remove('hidden');
+  $('ai-learn-box').classList.remove('hidden');
+  updateLessonUi();
 }
+
+$('btn-save-lesson').addEventListener('click', () => {
+  const note = $('ai-lesson-note').value.trim();
+  const correctAddress = $('address-input').value.trim();
+  const list = loadAiLessons();
+  list.unshift({
+    date: new Date().toISOString().slice(0, 10),
+    aiTitle: state.aiInfo?.title || '',
+    aiAddress: state.aiInfo?.address || '',
+    aiClosedStreet: state.aiInfo?.closedStreet || '',
+    correctAddress,
+    correctLat: Number(state.lat.toFixed(6)),
+    correctLon: Number(state.lon.toFixed(6)),
+    note,
+  });
+  saveAiLessons(list);
+  $('ai-lesson-note').value = '';
+  setStatus(`Rettelse gemt til AI-hukommelse (${Math.min(list.length, MAX_AI_LESSONS)}/${MAX_AI_LESSONS}).`);
+});
+
+$('btn-clear-lessons').addEventListener('click', () => {
+  localStorage.removeItem(AI_LESSONS_STORAGE);
+  updateLessonUi();
+  setStatus('AI-hukommelsen er nulstillet.');
+});
 
 const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JSON-kodeblok i dette format (ingen ekstra forklaring):
 \`\`\`json
@@ -329,7 +449,14 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
 
 $('btn-copy-copilot-prompt').addEventListener('click', async () => {
   const extraInfo = $('extra-info-input')?.value.trim() || '';
-  const fullPrompt = extraInfo ? `${COPILOT_PROMPT}\n\nYderligere info: ${extraInfo}` : COPILOT_PROMPT;
+  const lessonsBlock = getAiLessonsPromptBlock();
+  const fullPrompt = [
+    COPILOT_PROMPT,
+    lessonsBlock,
+    extraInfo ? `Yderligere info: ${extraInfo}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
   await navigator.clipboard.writeText(fullPrompt);
   setStatus('Prompt kopieret! Indsæt den i M365 Copilot sammen med din skilteplan.');
 });
@@ -400,9 +527,14 @@ async function listGeminiFlashModels(apiKey) {
 }
 
 async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress) {
+  const lessonsBlock = getAiLessonsPromptBlock();
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
 {"title":"","address":"","lat":null,"lon":null,"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
-${extractedText ? `PDF-tekst: ${extractedText.slice(0, 2500)}` : ''}`;
+VIGTIGT:
+- "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!
+- Udfyld "address" så præcist som muligt ("vejnavn + evt. husnr + postnr + by") ud fra tekstboks, vejskilte og kort.
+${lessonsBlock}
+${extractedText ? `PDF-tekst:\n${extractedText.slice(0, 2500)}` : ''}`;
   const bodyStr = JSON.stringify({
     contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mimeType, data: imageBase64 } }] }],
     generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
@@ -472,8 +604,10 @@ $('btn-clear-file').addEventListener('click', (e) => {
   $('dropzone-preview').classList.add('hidden');
   $('dropzone-empty').classList.remove('hidden');
   $('ai-box').classList.add('hidden');
+  $('ai-learn-box').classList.add('hidden');
   $('ai-action-row').classList.add('hidden');
   state.imageBase64 = null;
+  state.pdfCoords = null;
 });
 
 // Direct browser HAFAS fallback (for GitHub Pages)
@@ -779,6 +913,7 @@ $('btn-save-settings').addEventListener('click', () => {
 
 // Init: check if local server API is running
 (async () => {
+  updateLessonUi();
   setCenter(state.lat, state.lon, true);
   try {
     const resp = await fetch('/api/config');
