@@ -350,11 +350,11 @@ async function listGeminiFlashModels(apiKey) {
           !/image|tts|audio|live|thinking|omni|lite/i.test(m.name)
       )
       .map((m) => m.name.replace(/^models\//, ''));
-    // Prefer stable (non-preview/non-exp) models first, then newest
+    // Prefer numbered stable models first, then -latest, then preview/exp
     candidates.sort((a, b) => {
-      const aPre = /preview|exp/i.test(a) ? 1 : 0;
-      const bPre = /preview|exp/i.test(b) ? 1 : 0;
-      if (aPre !== bPre) return aPre - bPre;
+      const rank = (s) => (/preview|exp/i.test(s) ? 2 : /latest/i.test(s) ? 1 : 0);
+      const rDiff = rank(a) - rank(b);
+      if (rDiff !== 0) return rDiff;
       return b.localeCompare(a);
     });
     return [...new Set([...candidates, ...fallback])];
@@ -392,7 +392,7 @@ ${extractedText ? `PDF-tekst: ${extractedText.slice(0, 2500)}` : ''}`;
       if (errData?.error?.message) detail += `: ${errData.error.message}`;
     } catch {}
     lastError = detail;
-    if (resp.status !== 404 && resp.status !== 429) {
+    if (![404, 429, 500, 503].includes(resp.status)) {
       throw new Error(detail);
     }
   }

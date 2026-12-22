@@ -406,7 +406,7 @@ ${extractedText ? `\nUdtrukket PDF-tekst fra dokumentet:\n${extractedText.slice(
     );
 
   let resp = await callModel('gemini-2.5-flash');
-  if (resp.status === 404 || resp.status === 429) {
+  if ([404, 429, 500, 503].includes(resp.status)) {
     const listResp = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
     );
@@ -423,13 +423,13 @@ ${extractedText ? `\nUdtrukket PDF-tekst fra dokumentet:\n${extractedText.slice(
         )
         .map((m) => m.name.replace(/^models\//, ''))
         .sort((a, b) => {
-          const aPre = /preview|exp/i.test(a) ? 1 : 0;
-          const bPre = /preview|exp/i.test(b) ? 1 : 0;
-          return aPre !== bPre ? aPre - bPre : b.localeCompare(a);
+          const rank = (s) => (/preview|exp/i.test(s) ? 2 : /latest/i.test(s) ? 1 : 0);
+          const rDiff = rank(a) - rank(b);
+          return rDiff !== 0 ? rDiff : b.localeCompare(a);
         });
-      for (const m of candidates.slice(0, 5)) {
+      for (const m of candidates.slice(0, 6)) {
         resp = await callModel(m);
-        if (resp.ok || (resp.status !== 404 && resp.status !== 429)) break;
+        if (resp.ok || ![404, 429, 500, 503].includes(resp.status)) break;
       }
     }
   }
