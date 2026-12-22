@@ -161,16 +161,61 @@ async function geocodeAddressNominatim(query) {
   return null;
 }
 
-async function locateFromAiInfo(info) {
-  if (state.pdfCoords) {
-    setCenter(state.pdfCoords.lat, state.pdfCoords.lon, true);
-    return 'PDF-koordinater';
-  }
+async function geocodeSingleQuery(q, cityPart = '') {
+  const clean = (q || '').replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+  if (!clean) return null;
+  const hasCity = /\b\d{4}\b|,/.test(clean);
+  const full = !hasCity && cityPart ? `${clean}, ${cityPart}` : clean;
+  const isIntersection = /[&/]|kryds/i.test(full);
 
+  if (isIntersection) {
+    const osmHit = await geocodeAddressNominatim(full.replace(/\s*\/\s*/g, ' & '));
+    if (osmHit) return { ...osmHit, via: 'OpenStreetMap' };
+  }
+  const dawaHit = await geocodeAddressDAWA(full);
+  if (dawaHit) return { ...dawaHit, via: 'DAWA' };
+  const osmHit = await geocodeAddressNominatim(full);
+  if (osmHit) return { ...osmHit, via: 'OpenStreetMap' };
+  return null;
+}
+
+async function locateFromAiInfo(info) {
   const rawAddr = (info?.address || '').trim();
   const street = (info?.closedStreet || '').trim();
   const cityMatch = rawAddr.match(/\b(\d{4}\s+[^\d,;]+|[^\d,;]+)$/);
   const cityPart = cityMatch ? cityMatch[1].trim() : '';
+
+  const closureLocs = Array.isArray(info?.closureLocations)
+    ? info.closureLocations.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 6)
+    : [];
+
+  if (closureLocs.length) {
+    const o45Points = [];
+    for (const loc of closureLocs) {
+      const hit = await geocodeSingleQuery(loc, cityPart);
+      if (hit) o45Points.push(hit);
+    }
+    if (o45Points.length === 1) {
+      $('address-input').value = o45Points[0].label;
+      setCenter(o45Points[0].lat, o45Points[0].lon, true);
+      return `O45-skilt via ${o45Points[0].via} (${o45Points[0].label})`;
+    }
+    if (o45Points.length >= 2) {
+      const avgLat = o45Points.reduce((s, p) => s + p.lat, 0) / o45Points.length;
+      const avgLon = o45Points.reduce((s, p) => s + p.lon, 0) / o45Points.length;
+      $('address-input').value = o45Points[0].label;
+      setCenter(avgLat, avgLon, false);
+      state.closurePts = o45Points.map((p) => [Number(p.lat.toFixed(6)), Number(p.lon.toFixed(6))]);
+      redrawUserLines();
+      map.fitBounds(L.latLngBounds(state.closurePts), { padding: [50, 50], maxZoom: 16 });
+      return `${o45Points.length} O45-skilte (spærret strækning tegnet)`;
+    }
+  }
+
+  if (state.pdfCoords) {
+    setCenter(state.pdfCoords.lat, state.pdfCoords.lon, true);
+    return 'PDF-koordinater';
+  }
 
   const queries = [
     rawAddr,
@@ -184,19 +229,11 @@ async function locateFromAiInfo(info) {
   if (uniqueQueries.length) $('address-input').value = uniqueQueries[0];
 
   for (const q of uniqueQueries) {
-    const dawaHit = await geocodeAddressDAWA(q);
-    if (dawaHit) {
-      $('address-input').value = dawaHit.label;
-      setCenter(dawaHit.lat, dawaHit.lon, true);
-      return `DAWA (${dawaHit.label})`;
-    }
-  }
-
-  for (const q of uniqueQueries) {
-    const osmHit = await geocodeAddressNominatim(q);
-    if (osmHit) {
-      setCenter(osmHit.lat, osmHit.lon, true);
-      return `OpenStreetMap (${osmHit.label.split(',').slice(0, 2).join(', ')})`;
+    const hit = await geocodeSingleQuery(q, '');
+    if (hit) {
+      $('address-input').value = hit.label;
+      setCenter(hit.lat, hit.lon, true);
+      return `${hit.via} (${hit.label})`;
     }
   }
 
@@ -472,9 +509,12 @@ function getAiLessonsPromptBlock() {
 function renderAiBox(info, labelPrefix, locatedVia = '') {
   const aiBox = $('ai-box');
   const signsText = Array.isArray(info.signsFound) && info.signsFound.length ? info.signsFound.join(', ') : '';
+  const o45Text =
+    Array.isArray(info.closureLocations) && info.closureLocations.length ? info.closureLocations.join(' | ') : '';
   aiBox.innerHTML = `
     <strong>${labelPrefix} (${info.title || 'Skilteplan'}):</strong><br/>
     ${info.address ? `<b>Adresse:</b> ${info.address}<br/>` : ''}
+    ${o45Text ? `<b>O45-spærringer:</b> ${o45Text}<br/>` : ''}
     ${info.closedStreet ? `<b>Spærret vej:</b> ${info.closedStreet}<br/>` : ''}
     ${info.closedDescription ? `<b>Strækning:</b> ${info.closedDescription}<br/>` : ''}
     ${info.detourDescription ? `<b>Omkørsel:</b> ${info.detourDescription}<br/>` : ''}
@@ -513,7 +553,8 @@ $('btn-clear-lessons').addEventListener('click', () => {
 });
 
 const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
-- C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44-spærrebomme eller rød markering = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
+- O45 (rød/hvid afspærringsbom / spærrebom på tværs af vejen) markerer de PRÆCISE steder for spærringen! Der kan være ét eller flere O45-skilte (typisk ét i hver ende af spærringen eller ved sideveje). Aflæs nærmeste husnummer eller vejkryds ("Vej A & Vej B, postnr by") lige dér hvor HVERT O45-skilt står, og skriv dem i "closureLocations".
+- C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller rød markering = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
 - L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
 - O41 / gule skilte med sort pil eller gul linje = OMKØRSEL ("detourDescription") — må IKKE forveksles med selve spærringen.
 - Tegningshoved / tekstboks i hjørnet indeholder typisk projektnavn ("title") og adresse/vej/postnr./by ("address").`;
@@ -525,6 +566,7 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
   "address": "vejnavn + evt. husnr + postnr + by",
   "lat": null,
   "lon": null,
+  "closureLocations": ["præcis adresse/husnr eller vejkryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
   "signsFound": ["kort liste over hvilke skilte du ser og hvor"],
   "closedStreet": "navn på spærret vej",
   "closedDescription": "præcis strækning der er fysisk spærret (fra-til)",
@@ -616,10 +658,11 @@ async function listGeminiFlashModels(apiKey) {
 async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress) {
   const lessonsBlock = getAiLessonsPromptBlock();
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
-{"title":"","address":"","lat":null,"lon":null,"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
+{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${DANISH_SIGNS_GUIDE}
 VIGTIGT:
-- List først konkrete skilte du ser på tegningen i "signsFound" (fx "C21 ved Tingvej 4", "L11 ved Hadsundvej").
+- List først konkrete skilte du ser på tegningen i "signsFound" (fx "O45 ved Tingvej 10", "O45 ved Tingvej 28", "L11 ved Hadsundvej").
+- Find ALLE O45-spærrebomme på kortet og skriv nærmeste husnummer eller vejkryds ("Vej A & Vej B, postnr by") for hvert O45-skilt i "closureLocations".
 - "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!
 - Udfyld "address" så præcist som muligt ("vejnavn + evt. husnr + postnr + by") ud fra tekstboks, vejskilte og kort.
 ${lessonsBlock}
