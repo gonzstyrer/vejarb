@@ -360,20 +360,24 @@ ${extractedText ? `PDF-tekst: ${extractedText.slice(0, 2500)}` : ''}`;
     generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
   });
 
-  const tryModel = async (model) => {
+  const tryModel = async (version, model) => {
     return fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      `https://generativelanguage.googleapis.com/${version}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
       { method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyStr }
     );
   };
 
-  let resp = await tryModel('gemini-2.5-flash');
+  let usedModel = 'gemini-2.5-flash';
+  let resp = await tryModel('v1beta', usedModel);
   if (resp.status === 404) {
-    const discovered = await pickGeminiFlashModel(apiKey);
-    resp = await tryModel(discovered);
+    usedModel = await pickGeminiFlashModel(apiKey);
+    resp = await tryModel('v1beta', usedModel);
+    if (resp.status === 404) {
+      resp = await tryModel('v1', usedModel);
+    }
   }
   if (!resp.ok) {
-    let detail = `HTTP ${resp.status}`;
+    let detail = `HTTP ${resp.status} (${usedModel})`;
     try {
       const errData = await resp.json();
       if (errData?.error?.message) detail += `: ${errData.error.message}`;
