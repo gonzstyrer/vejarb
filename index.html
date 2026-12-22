@@ -9,7 +9,7 @@
       href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=20261222d" />
+    <link rel="stylesheet" href="styles.css?v=20261222e" />
   </head>
   <body>
     <header class="topbar">
@@ -59,6 +59,11 @@
               rows="2"
               placeholder="Fx spærret mellem nr. 10 og 24, tidsrum, omkørselsvej eller andre noter..."
             ></textarea>
+          </div>
+          <div id="ai-action-row" class="ai-action-row hidden">
+            <button id="btn-run-ai" class="btn btn-secondary btn-full" type="button">
+              🤖 Analysér skilteplan med Gemini
+            </button>
           </div>
 
           <details class="copilot-bridge">
@@ -178,6 +183,6 @@
     </dialog>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-    <script type="module" src="app.js?v=20261222e"></script>
+    <script type="module" src="app.js?v=20261222f"></script>
   </body>
 </html>

@@ -223,12 +223,31 @@ async function handleFile(file) {
     });
   }
 
-  // Run AI analysis if key is available (server or localStorage)
+  // Show AI analysis button if a key is available (user can fill in extra info first)
   const localKey = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
   if (localKey || state.hasServerGeminiKey) {
-    await runAiAnalysis(localKey);
+    $('ai-action-row').classList.remove('hidden');
+    setStatus('Skilteplan indlæst. Tilføj evt. yderligere info og klik "Analysér skilteplan med Gemini".');
+  } else {
+    $('ai-action-row').classList.add('hidden');
   }
 }
+
+$('btn-run-ai').addEventListener('click', async () => {
+  if (!state.imageBase64) return;
+  const localKey = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
+  if (!localKey && !state.hasServerGeminiKey) {
+    $('settings-dialog').showModal();
+    return;
+  }
+  const btn = $('btn-run-ai');
+  btn.disabled = true;
+  try {
+    await runAiAnalysis(localKey);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 async function runAiAnalysis(localKey) {
   const aiBox = $('ai-box');
@@ -453,6 +472,7 @@ $('btn-clear-file').addEventListener('click', (e) => {
   $('dropzone-preview').classList.add('hidden');
   $('dropzone-empty').classList.remove('hidden');
   $('ai-box').classList.add('hidden');
+  $('ai-action-row').classList.add('hidden');
   state.imageBase64 = null;
 });
 
@@ -749,6 +769,11 @@ $('btn-save-settings').addEventListener('click', () => {
   const val = $('gemini-key-input').value.trim();
   if (val) localStorage.setItem(GEMINI_KEY_STORAGE, val);
   else localStorage.removeItem(GEMINI_KEY_STORAGE);
+  if (state.imageBase64 && (val || state.hasServerGeminiKey)) {
+    $('ai-action-row').classList.remove('hidden');
+  } else {
+    $('ai-action-row').classList.add('hidden');
+  }
   $('settings-dialog').close();
 });
 

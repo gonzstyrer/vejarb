@@ -305,6 +305,10 @@ textarea {
   margin-bottom: 4px;
 }
 
+.ai-action-row {
+  margin-top: 8px;
+}
+
 .input-group {
   display: flex;
   gap: 6px;
