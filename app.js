@@ -161,17 +161,73 @@ async function geocodeAddressNominatim(query) {
   return null;
 }
 
+async function fetchDawaRoadPoints(roadQuery) {
+  try {
+    const res = await fetch(
+      `https://api.dataforsyningen.dk/adgangsadresser?q=${encodeURIComponent(roadQuery)}&per_side=100`
+    );
+    if (!res.ok) return [];
+    const items = await res.json();
+    return items
+      .map((it) => {
+        const c = it.adgangsadresse?.adgangspunkt?.koordinater || it.adgangspunkt?.koordinater;
+        return Array.isArray(c) && c.length >= 2 ? { lat: c[1], lon: c[0], label: it.adressebetegnelse || roadQuery } : null;
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function geocodeIntersectionDAWA(roadA, roadB, cityHint = '') {
+  const qA = cityHint ? `${roadA}, ${cityHint}` : roadA;
+  const qB = cityHint ? `${roadB}, ${cityHint}` : roadB;
+  const [ptsA, ptsB] = await Promise.all([fetchDawaRoadPoints(qA), fetchDawaRoadPoints(qB)]);
+  if (!ptsA.length || !ptsB.length) return null;
+
+  let bestA = null;
+  let bestDist2 = Infinity;
+  const cosLat = Math.cos((ptsA[0].lat * Math.PI) / 180);
+  for (const a of ptsA) {
+    for (const b of ptsB) {
+      const dy = (a.lat - b.lat) * 111320;
+      const dx = (a.lon - b.lon) * 111320 * cosLat;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestDist2) {
+        bestDist2 = d2;
+        bestA = a;
+      }
+    }
+  }
+  if (!bestA || bestDist2 > 800 * 800) return null;
+  return {
+    lat: bestA.lat,
+    lon: bestA.lon,
+    label: `${roadA} / ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
+  };
+}
+
 async function geocodeSingleQuery(q, cityPart = '') {
   const clean = (q || '').replace(/\s*\([^)]*\)\s*/g, ' ').trim();
   if (!clean) return null;
   const hasCity = /\b\d{4}\b|,/.test(clean);
   const full = !hasCity && cityPart ? `${clean}, ${cityPart}` : clean;
-  const isIntersection = /[&/]|kryds/i.test(full);
 
-  if (isIntersection) {
-    const osmHit = await geocodeAddressNominatim(full.replace(/\s*\/\s*/g, ' & '));
-    if (osmHit) return { ...osmHit, via: 'OpenStreetMap' };
+  const commaIdx = full.indexOf(',');
+  const mainPart = (commaIdx >= 0 ? full.slice(0, commaIdx) : full).trim();
+  const tailCity = (commaIdx >= 0 ? full.slice(commaIdx + 1) : cityPart).trim();
+  const splitMatch = mainPart.match(/^(.+?)\s*(?:&|\/|\bog\b|\bved\b)\s*(.+)$/i);
+  if (splitMatch) {
+    const roadA = splitMatch[1].trim();
+    const roadB = splitMatch[2].trim();
+    if (roadA && roadB && !/^\d+$/.test(roadB)) {
+      const interHit = await geocodeIntersectionDAWA(roadA, roadB, tailCity);
+      if (interHit) return { ...interHit, via: 'DAWA kryds' };
+      const osmHit = await geocodeAddressNominatim(`${roadA} & ${roadB}${tailCity ? `, ${tailCity}` : ''}`);
+      if (osmHit) return { ...osmHit, via: 'OpenStreetMap' };
+    }
   }
+
   const dawaHit = await geocodeAddressDAWA(full);
   if (dawaHit) return { ...dawaHit, via: 'DAWA' };
   const osmHit = await geocodeAddressNominatim(full);
@@ -553,7 +609,8 @@ $('btn-clear-lessons').addEventListener('click', () => {
 });
 
 const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
-- O45 (rød/hvid afspærringsbom / spærrebom på tværs af vejen) markerer de PRÆCISE steder for spærringen! Der kan være ét eller flere O45-skilte (typisk ét i hver ende af spærringen eller ved sideveje). Aflæs nærmeste husnummer eller vejkryds ("Vej A & Vej B, postnr by") lige dér hvor HVERT O45-skilt står, og skriv dem i "closureLocations".
+- BEMÆRK HENVISNINGSPILE: Skiltesymboler (O45, C21, L11 osv.) er ofte tegnet ude ved siden af vejen med en tynd streg/pil, der peger ind på det præcise sted på vejen, hvor skiltet står! Følg altid pilen/stregen fra skiltet ind til vejen for at se hvilken vej og hvilket kryds/husnummer der reelt spærres.
+- O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! Der kan være ét eller flere O45-skilte (typisk ét i hver ende af spærringen eller ved sideveje). Aflæs hvor pilen fra HVERT O45-skilt peger hen (fx "Skovvej & Slotsgade, By" og "Skovvej & Lærkevej, By", eller nærmeste husnummer) og skriv dem i "closureLocations".
 - C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller rød markering = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
 - L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
 - O41 / gule skilte med sort pil eller gul linje = OMKØRSEL ("detourDescription") — må IKKE forveksles med selve spærringen.
