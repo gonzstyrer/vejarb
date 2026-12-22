@@ -406,7 +406,7 @@ ${extractedText ? `\nUdtrukket PDF-tekst fra dokumentet:\n${extractedText.slice(
     );
 
   let resp = await callModel('gemini-2.5-flash');
-  if (resp.status === 404) {
+  if (resp.status === 404 || resp.status === 429) {
     const listResp = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
     );
@@ -419,11 +419,17 @@ ${extractedText ? `\nUdtrukket PDF-tekst fra dokumentet:\n${extractedText.slice(
             m.supportedGenerationMethods.includes('generateContent') &&
             /gemini/i.test(m.name) &&
             /flash/i.test(m.name) &&
-            !/image|tts|audio|live|thinking/i.test(m.name)
+            !/image|tts|audio|live|thinking|omni|lite/i.test(m.name)
         )
-        .sort((a, b) => b.name.localeCompare(a.name));
-      if (candidates[0]) {
-        resp = await callModel(candidates[0].name.replace(/^models\//, ''));
+        .map((m) => m.name.replace(/^models\//, ''))
+        .sort((a, b) => {
+          const aPre = /preview|exp/i.test(a) ? 1 : 0;
+          const bPre = /preview|exp/i.test(b) ? 1 : 0;
+          return aPre !== bPre ? aPre - bPre : b.localeCompare(a);
+        });
+      for (const m of candidates.slice(0, 5)) {
+        resp = await callModel(m);
+        if (resp.ok || (resp.status !== 404 && resp.status !== 429)) break;
       }
     }
   }

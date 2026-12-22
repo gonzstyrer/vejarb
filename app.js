@@ -332,23 +332,35 @@ $('copilot-paste-input').addEventListener('paste', () => {
   setTimeout(() => applyCopilotText($('copilot-paste-input').value), 50);
 });
 
-async function pickGeminiFlashModel(apiKey) {
-  const resp = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
-  );
-  if (!resp.ok) return 'gemini-2.5-flash';
-  const data = await resp.json();
-  const candidates = (data.models || []).filter(
-    (m) =>
-      Array.isArray(m.supportedGenerationMethods) &&
-      m.supportedGenerationMethods.includes('generateContent') &&
-      /gemini/i.test(m.name) &&
-      /flash/i.test(m.name) &&
-      !/image|tts|audio|live|thinking/i.test(m.name)
-  );
-  // Prefer newest stable flash model
-  candidates.sort((a, b) => b.name.localeCompare(a.name));
-  return candidates[0]?.name?.replace(/^models\//, '') || 'gemini-2.5-flash';
+async function listGeminiFlashModels(apiKey) {
+  const fallback = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-flash-latest'];
+  try {
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+    );
+    if (!resp.ok) return fallback;
+    const data = await resp.json();
+    const candidates = (data.models || [])
+      .filter(
+        (m) =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent') &&
+          /gemini/i.test(m.name) &&
+          /flash/i.test(m.name) &&
+          !/image|tts|audio|live|thinking|omni|lite/i.test(m.name)
+      )
+      .map((m) => m.name.replace(/^models\//, ''));
+    // Prefer stable (non-preview/non-exp) models first, then newest
+    candidates.sort((a, b) => {
+      const aPre = /preview|exp/i.test(a) ? 1 : 0;
+      const bPre = /preview|exp/i.test(b) ? 1 : 0;
+      if (aPre !== bPre) return aPre - bPre;
+      return b.localeCompare(a);
+    });
+    return [...new Set([...candidates, ...fallback])];
+  } catch {
+    return fallback;
+  }
 }
 
 async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText) {
@@ -360,32 +372,31 @@ ${extractedText ? `PDF-tekst: ${extractedText.slice(0, 2500)}` : ''}`;
     generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
   });
 
-  const tryModel = async (version, model) => {
-    return fetch(
+  const tryModel = (version, model) =>
+    fetch(
       `https://generativelanguage.googleapis.com/${version}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
       { method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyStr }
     );
-  };
 
-  let usedModel = 'gemini-2.5-flash';
-  let resp = await tryModel('v1beta', usedModel);
-  if (resp.status === 404) {
-    usedModel = await pickGeminiFlashModel(apiKey);
-    resp = await tryModel('v1beta', usedModel);
-    if (resp.status === 404) {
-      resp = await tryModel('v1', usedModel);
+  const models = await listGeminiFlashModels(apiKey);
+  let lastError = 'Ingen tilgængelig Gemini Flash-model fundet.';
+  for (const model of models.slice(0, 6)) {
+    const resp = await tryModel('v1beta', model);
+    if (resp.ok) {
+      const data = await resp.json();
+      return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
     }
-  }
-  if (!resp.ok) {
-    let detail = `HTTP ${resp.status} (${usedModel})`;
+    let detail = `HTTP ${resp.status} (${model})`;
     try {
       const errData = await resp.json();
       if (errData?.error?.message) detail += `: ${errData.error.message}`;
     } catch {}
-    throw new Error(detail);
+    lastError = detail;
+    if (resp.status !== 404 && resp.status !== 429) {
+      throw new Error(detail);
+    }
   }
-  const data = await resp.json();
-  return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+  throw new Error(lastError);
 }
 
 // Drag & drop events
