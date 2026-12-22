@@ -140,6 +140,76 @@ async function geocodeAddressDAWA(query) {
   return null;
 }
 
+async function geocodeAddressNominatim(query) {
+  const q = (query || '').trim();
+  if (!q) return null;
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&limit=1&q=${encodeURIComponent(q)}`,
+      { headers: { accept: 'application/json' } }
+    );
+    if (!res.ok) return null;
+    const items = await res.json();
+    if (items.length && Number.isFinite(Number(items[0].lat)) && Number.isFinite(Number(items[0].lon))) {
+      return {
+        lat: Number(items[0].lat),
+        lon: Number(items[0].lon),
+        label: items[0].display_name || q,
+      };
+    }
+  } catch {}
+  return null;
+}
+
+async function locateFromAiInfo(info) {
+  if (state.pdfCoords) {
+    setCenter(state.pdfCoords.lat, state.pdfCoords.lon, true);
+    return 'PDF-koordinater';
+  }
+
+  const rawAddr = (info?.address || '').trim();
+  const street = (info?.closedStreet || '').trim();
+  const cityMatch = rawAddr.match(/\b(\d{4}\s+[^\d,;]+|[^\d,;]+)$/);
+  const cityPart = cityMatch ? cityMatch[1].trim() : '';
+
+  const queries = [
+    rawAddr,
+    street && cityPart ? `${street}, ${cityPart}` : '',
+    street,
+  ]
+    .map((s) => s.replace(/\s*\([^)]*\)\s*/g, ' ').trim())
+    .filter(Boolean);
+  const uniqueQueries = [...new Set(queries)];
+
+  if (uniqueQueries.length) $('address-input').value = uniqueQueries[0];
+
+  for (const q of uniqueQueries) {
+    const dawaHit = await geocodeAddressDAWA(q);
+    if (dawaHit) {
+      $('address-input').value = dawaHit.label;
+      setCenter(dawaHit.lat, dawaHit.lon, true);
+      return `DAWA (${dawaHit.label})`;
+    }
+  }
+
+  for (const q of uniqueQueries) {
+    const osmHit = await geocodeAddressNominatim(q);
+    if (osmHit) {
+      setCenter(osmHit.lat, osmHit.lon, true);
+      return `OpenStreetMap (${osmHit.label.split(',').slice(0, 2).join(', ')})`;
+    }
+  }
+
+  const latNum = Number(info?.lat);
+  const lonNum = Number(info?.lon);
+  if (info?.lat !== null && info?.lon !== null && Number.isFinite(latNum) && Number.isFinite(lonNum) && latNum > 54 && lonNum > 7) {
+    setCenter(latNum, lonNum, true);
+    return 'AI-koordinater (tjek punktet på kortet)';
+  }
+
+  return '';
+}
+
 // DAWA address search
 async function searchAddress(query) {
   const q = query.trim();
@@ -151,7 +221,13 @@ async function searchAddress(query) {
   box.innerHTML = '';
   if (!items.length) {
     box.classList.add('hidden');
+    const osmHit = await geocodeAddressNominatim(q);
+    if (osmHit) setCenter(osmHit.lat, osmHit.lon, true);
     return;
+  }
+  const firstCoords = items[0]?.adgangsadresse?.adgangspunkt?.koordinater;
+  if (Array.isArray(firstCoords) && firstCoords.length >= 2) {
+    setCenter(firstCoords[1], firstCoords[0], true);
   }
   items.forEach((it) => {
     const div = document.createElement('div');
@@ -323,28 +399,12 @@ async function runAiAnalysis(localKey) {
     }
 
     state.aiInfo = info;
-    renderAiBox(info, '🤖 AI-aflæsning');
-    let locatedVia = '';
-    if (state.pdfCoords) {
-      setCenter(state.pdfCoords.lat, state.pdfCoords.lon, true);
-      locatedVia = 'PDF-koordinater';
-    } else {
-      const addrQuery = info.address || info.closedStreet || '';
-      if (addrQuery) $('address-input').value = addrQuery;
-      const dawaHit = addrQuery ? await geocodeAddressDAWA(addrQuery) : null;
-      if (dawaHit) {
-        $('address-input').value = dawaHit.label;
-        setCenter(dawaHit.lat, dawaHit.lon, true);
-        locatedVia = `DAWA (${dawaHit.label})`;
-      } else if (Number.isFinite(info.lat) && Number.isFinite(info.lon)) {
-        setCenter(info.lat, info.lon, true);
-        locatedVia = 'AI-koordinater (tjek punktet på kortet)';
-      } else if (addrQuery) {
-        await searchAddress(addrQuery);
-      }
-    }
+    const locatedVia = await locateFromAiInfo(info);
+    renderAiBox(info, '🤖 AI-aflæsning', locatedVia);
     setStatus(
-      `Skilteplan aflæst${locatedVia ? ` — punkt sat via ${locatedVia}` : ''}. Ret evt. punktet eller tegn strækning og klik "Tjek busruter".`
+      locatedVia
+        ? `Skilteplan aflæst — punkt sat via ${locatedVia}. Ret evt. punktet eller tegn strækning og klik "Tjek busruter".`
+        : 'Skilteplan aflæst, men adressen kunne ikke findes på kortet. Søg adresse i trin 2 eller træk punktet manuelt.'
     );
   } catch (err) {
     const overloadHint = /503|timeout/i.test(err.message)
@@ -393,7 +453,7 @@ function getAiLessonsPromptBlock() {
   return `\nTidligere rettelser/regler fra brugeren (lær af disse):\n${lines.join('\n')}`;
 }
 
-function renderAiBox(info, labelPrefix) {
+function renderAiBox(info, labelPrefix, locatedVia = '') {
   const aiBox = $('ai-box');
   aiBox.innerHTML = `
     <strong>${labelPrefix} (${info.title || 'Skilteplan'}):</strong><br/>
@@ -401,7 +461,8 @@ function renderAiBox(info, labelPrefix) {
     ${info.closedStreet ? `<b>Spærret vej:</b> ${info.closedStreet}<br/>` : ''}
     ${info.closedDescription ? `<b>Strækning:</b> ${info.closedDescription}<br/>` : ''}
     ${info.detourDescription ? `<b>Omkørsel:</b> ${info.detourDescription}<br/>` : ''}
-    ${info.blindVejInfo ? `<b>Blind vej:</b> ${info.blindVejInfo}` : ''}
+    ${info.blindVejInfo ? `<b>Blind vej:</b> ${info.blindVejInfo}<br/>` : ''}
+    <b>Kortpunkt:</b> ${locatedVia ? `📍 ${locatedVia}` : '⚠️ Ikke fundet automatisk — søg adresse i trin 2'}
   `;
   aiBox.classList.remove('hidden');
   $('ai-learn-box').classList.remove('hidden');
@@ -437,15 +498,16 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
 \`\`\`json
 {
   "title": "projektnavn",
-  "address": "vejnavn + husnr + postnr + by",
-  "lat": 56.000000,
-  "lon": 9.000000,
+  "address": "vejnavn + evt. husnr + postnr + by",
+  "lat": null,
+  "lon": null,
   "closedStreet": "navn på spærret vej",
   "closedDescription": "præcis strækning der er fysisk spærret (fra-til)",
   "detourDescription": "gul omkørsel hvis vist, ellers tom streng",
   "blindVejInfo": "hvor der er skiltet med blind vej"
 }
-\`\`\``;
+\`\`\`
+VIGTIGT: "lat" og "lon" må KUN udfyldes hvis præcise GPS-koordinater står skrevet direkte på planen — ellers skal de være null.`;
 
 $('btn-copy-copilot-prompt').addEventListener('click', async () => {
   const extraInfo = $('extra-info-input')?.value.trim() || '';
@@ -480,14 +542,13 @@ async function applyCopilotText(raw) {
     info = { title: 'M365 Copilot', lat: coords.lat, lon: coords.lon, closedDescription: txt.slice(0, 200) };
   }
   state.aiInfo = info;
-  renderAiBox(info, '💼 M365 Copilot');
-  if (Number.isFinite(Number(info.lat)) && Number.isFinite(Number(info.lon))) {
-    setCenter(Number(info.lat), Number(info.lon), true);
-  } else if (info.address) {
-    $('address-input').value = info.address;
-    await searchAddress(info.address);
-  }
-  setStatus('Copilot-svar indlæst. Tegn den spærrede strækning på kortet og klik "Tjek busruter".');
+  const locatedVia = await locateFromAiInfo(info);
+  renderAiBox(info, '💼 M365 Copilot', locatedVia);
+  setStatus(
+    locatedVia
+      ? `Copilot-svar indlæst — punkt sat via ${locatedVia}. Tegn evt. den spærrede strækning på kortet og klik "Tjek busruter".`
+      : 'Copilot-svar indlæst, men adressen kunne ikke findes på kortet. Søg adresse i trin 2.'
+  );
 }
 
 $('btn-apply-copilot').addEventListener('click', () => applyCopilotText($('copilot-paste-input').value));
