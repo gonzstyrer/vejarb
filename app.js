@@ -184,15 +184,17 @@ async function handleFile(file) {
       const buf = await file.arrayBuffer();
       const pdf = await pdfjs.getDocument({ data: buf }).promise;
       const page = await pdf.getPage(1);
-      const viewport = page.getViewport({ scale: 1.5 });
+      const baseVp = page.getViewport({ scale: 1 });
+      const scale = Math.min(1.5, 1800 / Math.max(baseVp.width, baseVp.height, 1));
+      const viewport = page.getViewport({ scale });
       const canvas = document.createElement('canvas');
       canvas.width = viewport.width;
       canvas.height = viewport.height;
       await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-      const dataUrl = canvas.toDataURL('image/png');
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
       $('plan-preview-img').src = dataUrl;
       state.imageBase64 = dataUrl.split(',')[1];
-      state.imageMime = 'image/png';
+      state.imageMime = 'image/jpeg';
 
       const textContent = await page.getTextContent();
       state.extractedText = textContent.items.map((i) => i.str).join(' ');
@@ -250,7 +252,15 @@ async function runAiAnalysis(localKey) {
       if (!resp.ok) throw new Error((await resp.json()).error || 'AI-fejl');
       info = await resp.json();
     } else {
-      info = await callGeminiDirect(localKey, state.imageBase64, state.imageMime, state.extractedText);
+      info = await callGeminiDirect(
+        localKey,
+        state.imageBase64,
+        state.imageMime,
+        state.extractedText,
+        (model) => {
+          aiBox.textContent = `🤖 Analyserer skilteplan med ${model}...`;
+        }
+      );
     }
 
     state.aiInfo = info;
@@ -263,7 +273,10 @@ async function runAiAnalysis(localKey) {
     }
     setStatus('Skilteplan aflæst. Tegn evt. den præcise spærrede strækning på kortet og klik "Tjek busruter".');
   } catch (err) {
-    aiBox.textContent = `AI-analyse fejlede: ${err.message}`;
+    const overloadHint = /503|timeout/i.test(err.message)
+      ? ' — Google Gemini er midlertidigt overbelastet. Prøv igen om lidt, eller brug M365 Copilot / adressesøgning.'
+      : '';
+    aiBox.textContent = `AI-analyse fejlede: ${err.message}${overloadHint}`;
   }
 }
 
@@ -333,7 +346,7 @@ $('copilot-paste-input').addEventListener('paste', () => {
 });
 
 async function listGeminiFlashModels(apiKey) {
-  const fallback = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-flash-latest'];
+  const fallback = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite'];
   try {
     const resp = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
@@ -347,12 +360,12 @@ async function listGeminiFlashModels(apiKey) {
           m.supportedGenerationMethods.includes('generateContent') &&
           /gemini/i.test(m.name) &&
           /flash/i.test(m.name) &&
-          !/image|tts|audio|live|thinking|omni|lite/i.test(m.name)
+          !/image|tts|audio|live|thinking|omni/i.test(m.name)
       )
       .map((m) => m.name.replace(/^models\//, ''));
-    // Prefer numbered stable models first, then -latest, then preview/exp
+    // Prefer numbered stable models first, then -latest, then preview/exp, then lite
     candidates.sort((a, b) => {
-      const rank = (s) => (/preview|exp/i.test(s) ? 2 : /latest/i.test(s) ? 1 : 0);
+      const rank = (s) => (/lite/i.test(s) ? 3 : /preview|exp/i.test(s) ? 2 : /latest/i.test(s) ? 1 : 0);
       const rDiff = rank(a) - rank(b);
       if (rDiff !== 0) return rDiff;
       return b.localeCompare(a);
@@ -363,7 +376,7 @@ async function listGeminiFlashModels(apiKey) {
   }
 }
 
-async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText) {
+async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress) {
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
 {"title":"","address":"","lat":null,"lon":null,"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${extractedText ? `PDF-tekst: ${extractedText.slice(0, 2500)}` : ''}`;
@@ -372,16 +385,30 @@ ${extractedText ? `PDF-tekst: ${extractedText.slice(0, 2500)}` : ''}`;
     generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
   });
 
-  const tryModel = (version, model) =>
-    fetch(
-      `https://generativelanguage.googleapis.com/${version}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyStr }
-    );
+  const tryModel = async (version, model) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    try {
+      return await fetch(
+        `https://generativelanguage.googleapis.com/${version}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyStr, signal: controller.signal }
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   const models = await listGeminiFlashModels(apiKey);
   let lastError = 'Ingen tilgængelig Gemini Flash-model fundet.';
   for (const model of models.slice(0, 6)) {
-    const resp = await tryModel('v1beta', model);
+    if (onProgress) onProgress(model);
+    let resp;
+    try {
+      resp = await tryModel('v1beta', model);
+    } catch (err) {
+      lastError = err.name === 'AbortError' ? `Timeout efter 25s (${model})` : err.message;
+      continue;
+    }
     if (resp.ok) {
       const data = await resp.json();
       return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
