@@ -116,27 +116,28 @@ $('coords-input').addEventListener('change', () => {
   }
 });
 
-async function geocodeAddressDAWA(query) {
+async function geocodeAddressPhoton(query) {
   const q = (query || '').trim();
   if (!q) return null;
-  for (const endpoint of ['adresser', 'adgangsadresser']) {
-    try {
-      const res = await fetch(`https://api.dataforsyningen.dk/${endpoint}?q=${encodeURIComponent(q)}&per_side=1`);
-      if (!res.ok) continue;
-      const items = await res.json();
-      if (items.length) {
-        const it = items[0];
-        const coords = it.adgangsadresse?.adgangspunkt?.koordinater || it.adgangspunkt?.koordinater;
-        if (Array.isArray(coords) && coords.length >= 2) {
-          return {
-            lat: coords[1],
-            lon: coords[0],
-            label: it.adressebetegnelse || q,
-          };
-        }
-      }
-    } catch {}
-  }
+  try {
+    const res = await fetch(
+      `https://photon.komoot.io/api/?limit=3&q=${encodeURIComponent(q)}`
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const feat = (data.features || []).find((f) => {
+      const [lon, lat] = f.geometry?.coordinates || [];
+      return lat >= 54.4 && lat <= 58.0 && lon >= 7.5 && lon <= 15.5;
+    });
+    if (feat) {
+      const [lon, lat] = feat.geometry.coordinates;
+      const p = feat.properties || {};
+      const label = [p.name || p.street, p.housenumber, p.postcode, p.city || p.town || p.village]
+        .filter(Boolean)
+        .join(' ') || q;
+      return { lat, lon, label };
+    }
+  } catch {}
   return null;
 }
 
@@ -161,50 +162,36 @@ async function geocodeAddressNominatim(query) {
   return null;
 }
 
-async function fetchDawaRoadPoints(roadQuery) {
+async function geocodeIntersectionOSM(roadA, roadB, cityHint = '') {
+  const anchorQuery = cityHint || `${roadA}, Danmark`;
+  const anchor = (await geocodeAddressNominatim(anchorQuery)) || (await geocodeAddressPhoton(anchorQuery));
+  if (!anchor) return null;
+
+  const esc = (s) => s.replace(/["\\]/g, '').trim();
+  const overpassQuery = `[out:json][timeout:7];way(around:6000,${anchor.lat},${anchor.lon})["name"~"^${esc(roadA)}$",i]->.a;way(around:6000,${anchor.lat},${anchor.lon})["name"~"^${esc(roadB)}$",i]->.b;node(w.a)(w.b);out body;`;
   try {
-    const res = await fetch(
-      `https://api.dataforsyningen.dk/adgangsadresser?q=${encodeURIComponent(roadQuery)}&per_side=100`
-    );
-    if (!res.ok) return [];
-    const items = await res.json();
-    return items
-      .map((it) => {
-        const c = it.adgangsadresse?.adgangspunkt?.koordinater || it.adgangspunkt?.koordinater;
-        return Array.isArray(c) && c.length >= 2 ? { lat: c[1], lon: c[0], label: it.adressebetegnelse || roadQuery } : null;
-      })
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-async function geocodeIntersectionDAWA(roadA, roadB, cityHint = '') {
-  const qA = cityHint ? `${roadA}, ${cityHint}` : roadA;
-  const qB = cityHint ? `${roadB}, ${cityHint}` : roadB;
-  const [ptsA, ptsB] = await Promise.all([fetchDawaRoadPoints(qA), fetchDawaRoadPoints(qB)]);
-  if (!ptsA.length || !ptsB.length) return null;
-
-  let bestA = null;
-  let bestDist2 = Infinity;
-  const cosLat = Math.cos((ptsA[0].lat * Math.PI) / 180);
-  for (const a of ptsA) {
-    for (const b of ptsB) {
-      const dy = (a.lat - b.lat) * 111320;
-      const dx = (a.lon - b.lon) * 111320 * cosLat;
-      const d2 = dx * dx + dy * dy;
-      if (d2 < bestDist2) {
-        bestDist2 = d2;
-        bestA = a;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7500);
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      headers: { accept: 'application/json' },
+      body: `data=${encodeURIComponent(overpassQuery)}`,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = await res.json();
+      const node = (data.elements || []).find((e) => Number.isFinite(e.lat) && Number.isFinite(e.lon));
+      if (node) {
+        return {
+          lat: node.lat,
+          lon: node.lon,
+          label: `${roadA} & ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
+        };
       }
     }
-  }
-  if (!bestA || bestDist2 > 800 * 800) return null;
-  return {
-    lat: bestA.lat,
-    lon: bestA.lon,
-    label: `${roadA} / ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
-  };
+  } catch {}
+  return null;
 }
 
 async function geocodeSingleQuery(q, cityPart = '') {
@@ -221,24 +208,31 @@ async function geocodeSingleQuery(q, cityPart = '') {
     const roadA = splitMatch[1].trim();
     const roadB = splitMatch[2].trim();
     if (roadA && roadB && !/^\d+$/.test(roadB)) {
-      const interHit = await geocodeIntersectionDAWA(roadA, roadB, tailCity);
-      if (interHit) return { ...interHit, via: 'DAWA kryds' };
-      const osmHit = await geocodeAddressNominatim(`${roadA} & ${roadB}${tailCity ? `, ${tailCity}` : ''}`);
-      if (osmHit) return { ...osmHit, via: 'OpenStreetMap' };
+      const interHit = await geocodeIntersectionOSM(roadA, roadB, tailCity);
+      if (interHit) return { ...interHit, via: 'OSM kryds' };
+      const roadFallback =
+        (await geocodeAddressNominatim(`${roadA}${tailCity ? `, ${tailCity}` : ''}`)) ||
+        (await geocodeAddressPhoton(`${roadA}${tailCity ? `, ${tailCity}` : ''}`));
+      if (roadFallback) return { ...roadFallback, via: 'OpenStreetMap' };
     }
   }
 
-  const dawaHit = await geocodeAddressDAWA(full);
-  if (dawaHit) return { ...dawaHit, via: 'DAWA' };
   const osmHit = await geocodeAddressNominatim(full);
   if (osmHit) return { ...osmHit, via: 'OpenStreetMap' };
+  const photonHit = await geocodeAddressPhoton(full);
+  if (photonHit) return { ...photonHit, via: 'Photon' };
   return null;
 }
 
 async function locateFromAiInfo(info) {
   const rawAddr = (info?.address || '').trim();
+  const rawTitle = (info?.title || '').trim();
   const street = (info?.closedStreet || '').trim();
-  const cityMatch = rawAddr.match(/\b(\d{4}\s+[^\d,;]+|[^\d,;]+)$/);
+  const cityMatch =
+    rawAddr.match(/(?:,\s*|\b)(\d{4}\s+[^\d,;]+)$/) ||
+    rawAddr.match(/,\s*([^\d,;]+)$/) ||
+    rawTitle.match(/(?:,\s*|\b)(\d{4}\s+[^\d,;]+)$/) ||
+    rawTitle.match(/,\s*([^\d,;]+)$/);
   const cityPart = cityMatch ? cityMatch[1].trim() : '';
 
   const closureLocs = Array.isArray(info?.closureLocations)
@@ -303,34 +297,44 @@ async function locateFromAiInfo(info) {
   return '';
 }
 
-// DAWA address search
+// Address search (OpenStreetMap Nominatim + Photon)
 async function searchAddress(query) {
   const q = query.trim();
   if (!q) return;
-  const res = await fetch(`https://api.dataforsyningen.dk/adresser?q=${encodeURIComponent(q)}&per_side=6`);
-  if (!res.ok) return;
-  const items = await res.json();
   const box = $('address-suggestions');
   box.innerHTML = '';
+  let items = [];
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&limit=6&q=${encodeURIComponent(q)}`,
+      { headers: { accept: 'application/json' } }
+    );
+    if (res.ok) {
+      const raw = await res.json();
+      items = raw.map((it) => ({
+        label: it.display_name,
+        lat: Number(it.lat),
+        lon: Number(it.lon),
+      }));
+    }
+  } catch {}
+  if (!items.length) {
+    const photonHit = await geocodeAddressPhoton(q);
+    if (photonHit) items = [photonHit];
+  }
   if (!items.length) {
     box.classList.add('hidden');
-    const osmHit = await geocodeAddressNominatim(q);
-    if (osmHit) setCenter(osmHit.lat, osmHit.lon, true);
     return;
   }
-  const firstCoords = items[0]?.adgangsadresse?.adgangspunkt?.koordinater;
-  if (Array.isArray(firstCoords) && firstCoords.length >= 2) {
-    setCenter(firstCoords[1], firstCoords[0], true);
-  }
+  setCenter(items[0].lat, items[0].lon, true);
   items.forEach((it) => {
     const div = document.createElement('div');
     div.className = 'suggestion-item';
-    div.textContent = it.adressebetegnelse;
+    div.textContent = it.label;
     div.addEventListener('click', () => {
-      $('address-input').value = it.adressebetegnelse;
+      $('address-input').value = it.label;
       box.classList.add('hidden');
-      const [lon, lat] = it.adgangsadresse.adgangspunkt.koordinater;
-      setCenter(lat, lon, true);
+      setCenter(it.lat, it.lon, true);
     });
     box.appendChild(div);
   });
@@ -609,7 +613,7 @@ $('btn-clear-lessons').addEventListener('click', () => {
 });
 
 const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
-- BEMÆRK HENVISNINGSPILE: Skiltesymboler (O45, C21, L11 osv.) er ofte tegnet ude ved siden af vejen med en tynd streg/pil, der peger ind på det præcise sted på vejen, hvor skiltet står! Følg altid pilen/stregen fra skiltet ind til vejen for at se hvilken vej og hvilket kryds/husnummer der reelt spærres.
+- BEMÆRK HENVISNINGSPILE & TITEL VS. PIL: Skiltesymboler (O45, C21, L11 osv.) er ofte tegnet ude ved siden af vejen med en tynd streg/pil, der peger ind på det præcise sted på vejen, hvor skiltet gælder! Selvom projektets titel nævner én vej (fx en hovedvej), skal du ALTID følge pilen fra hvert skilt: peger pilen ind på en sidevej/tværvej, er det dén sidevej der er spærret!
 - O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! Der kan være ét eller flere O45-skilte (typisk ét i hver ende af spærringen eller ved sideveje). Aflæs hvor pilen fra HVERT O45-skilt peger hen (fx "Skovvej & Slotsgade, By" og "Skovvej & Lærkevej, By", eller nærmeste husnummer) og skriv dem i "closureLocations".
 - C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller rød markering = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
 - L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
