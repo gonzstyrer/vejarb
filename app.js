@@ -871,18 +871,97 @@ function toMetersXY(lat, lon, refLat) {
   return [lon * kx, lat * ky];
 }
 
-function minDistToTarget(poly, targetPts, refLat) {
+function distPointToSegM(p, a, b, refLat) {
+  const [px, py] = toMetersXY(p[0], p[1], refLat);
+  const [ax, ay] = toMetersXY(a[0], a[1], refLat);
+  const [bx, by] = toMetersXY(b[0], b[1], refLat);
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+function segsIntersect(a, b, c, d, refLat) {
+  const [ax, ay] = toMetersXY(a[0], a[1], refLat);
+  const [bx, by] = toMetersXY(b[0], b[1], refLat);
+  const [cx, cy] = toMetersXY(c[0], c[1], refLat);
+  const [dx, dy] = toMetersXY(d[0], d[1], refLat);
+  const ccw = (p1x, p1y, p2x, p2y, p3x, p3y) =>
+    (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
+  return (
+    ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
+    ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy)
+  );
+}
+
+function minDistToTarget(polyA, targetPts, refLat) {
+  const polyB = targetPts.length ? targetPts : [[state.lat, state.lon]];
+  if (!polyA.length || !polyB.length) return Infinity;
   let minD = Infinity;
-  const refPts = targetPts.length ? targetPts : [[state.lat, state.lon]];
-  for (const p of poly) {
-    const [px, py] = toMetersXY(p[0], p[1], refLat);
-    for (const q of refPts) {
-      const [qx, qy] = toMetersXY(q[0], q[1], refLat);
+  for (let i = 0; i < polyA.length; i++) {
+    for (let j = 0; j < polyB.length - 1; j++) {
+      const d = distPointToSegM(polyA[i], polyB[j], polyB[j + 1], refLat);
+      if (d < minD) minD = d;
+    }
+    if (polyB.length === 1) {
+      const [px, py] = toMetersXY(polyA[i][0], polyA[i][1], refLat);
+      const [qx, qy] = toMetersXY(polyB[0][0], polyB[0][1], refLat);
       const d = Math.hypot(px - qx, py - qy);
       if (d < minD) minD = d;
     }
   }
+  for (let j = 0; j < polyB.length; j++) {
+    for (let i = 0; i < polyA.length - 1; i++) {
+      const d = distPointToSegM(polyB[j], polyA[i], polyA[i + 1], refLat);
+      if (d < minD) minD = d;
+    }
+  }
+  for (let i = 0; i < polyA.length - 1; i++) {
+    for (let j = 0; j < polyB.length - 1; j++) {
+      if (segsIntersect(polyA[i], polyA[i + 1], polyB[j], polyB[j + 1], refLat)) {
+        return 0;
+      }
+    }
+  }
   return Math.round(minD);
+}
+
+function isSparsePoly(poly, refLat) {
+  if (poly.length < 2) return false;
+  let totalM = 0;
+  for (let i = 0; i < poly.length - 1; i++) {
+    const [ax, ay] = toMetersXY(poly[i][0], poly[i][1], refLat);
+    const [bx, by] = toMetersXY(poly[i + 1][0], poly[i + 1][1], refLat);
+    totalM += Math.hypot(bx - ax, by - ay);
+  }
+  return totalM / (poly.length - 1) > 250;
+}
+
+async function snapPolyToRoads(poly) {
+  if (poly.length < 2) return poly;
+  const dedup = poly.filter((p, idx) => idx === 0 || Math.hypot(p[0] - poly[idx - 1][0], p[1] - poly[idx - 1][1]) > 0.0001);
+  if (dedup.length < 2) return poly;
+  const step = Math.max(1, Math.ceil(dedup.length / 25));
+  const sampled = dedup.filter((_, i) => i % step === 0 || i === dedup.length - 1);
+  const coordsStr = sampled.map(([lt, ln]) => `${ln.toFixed(6)},${lt.toFixed(6)}`).join(';');
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    const res = await fetch(
+      `https://router.project-osrm.org/route/v1/driving/${coordsStr}?overview=full&geometries=geojson`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+    if (!res.ok) return poly;
+    const data = await res.json();
+    const coords = data.routes?.[0]?.geometry?.coordinates;
+    if (Array.isArray(coords) && coords.length > poly.length) {
+      return coords.map(([ln, lt]) => [lt, ln]);
+    }
+  } catch {}
+  return poly;
 }
 
 function getDefaultCheckDates() {
@@ -962,20 +1041,25 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
     ? await callHafasDirect(entries.map((r, i) => ({ meth: 'JourneyDetails', req: { jid: r.sampleJid, getPolyline: true }, id: String(i) })))
     : { svcResL: [] };
 
-  const routes = (jnyData.svcResL || []).map((res, i) => {
-    const r = entries[i];
-    const locs = res.res?.common?.locL || [];
-    const enc = res.res?.common?.polyL?.[0]?.crdEncYX;
-    const fullPoly = enc ? decodePoly(enc) : [];
-    const localPoly = fullPoly.filter(([lt, ln]) => Math.hypot(...toMetersXY(lt - lat, ln - lon, lat)) < 4000);
-    const minDistClosure = minDistToTarget(fullPoly, closedSegment, lat);
-    const minDistDetour = detourSegments.length ? minDistToTarget(fullPoly, detourSegments[0], lat) : null;
-    const impact = minDistClosure <= 45 ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
-    const stopNames = (res.res?.journey?.stopL || []).map((s) => locs[s.locX]?.name).filter(Boolean);
-    const depObj = {};
-    for (const [k, v] of r.departures) depObj[k] = [...v].sort();
-    return { lineName: r.lineName, dirTxt: r.dirTxt, impact, minDistClosure, minDistDetour, contextStops: stopNames.slice(0, 8), departures: depObj, localPoly };
-  });
+  const routes = await Promise.all(
+    (jnyData.svcResL || []).map(async (res, i) => {
+      const r = entries[i];
+      const locs = res.res?.common?.locL || [];
+      const enc = res.res?.common?.polyL?.[0]?.crdEncYX;
+      const fullPoly = enc ? decodePoly(enc) : [];
+      const nearPoly = fullPoly.filter(([lt, ln]) => Math.hypot(...toMetersXY(lt - lat, ln - lon, lat)) < 6000);
+      const snappedNear = isSparsePoly(nearPoly, lat) ? await snapPolyToRoads(nearPoly) : nearPoly;
+      const localPoly = snappedNear.filter(([lt, ln]) => Math.hypot(...toMetersXY(lt - lat, ln - lon, lat)) < 4200);
+      const polyForCheck = snappedNear.length ? snappedNear : fullPoly;
+      const minDistClosure = minDistToTarget(polyForCheck, closedSegment, lat);
+      const minDistDetour = detourSegments.length ? minDistToTarget(polyForCheck, detourSegments[0], lat) : null;
+      const impact = minDistClosure <= 45 ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
+      const stopNames = (res.res?.journey?.stopL || []).map((s) => locs[s.locX]?.name).filter(Boolean);
+      const depObj = {};
+      for (const [k, v] of r.departures) depObj[k] = [...v].sort();
+      return { lineName: r.lineName, dirTxt: r.dirTxt, impact, minDistClosure, minDistDetour, contextStops: stopNames.slice(0, 8), departures: depObj, localPoly };
+    })
+  );
   const order = { direct: 0, indirect: 1, unaffected: 2 };
   routes.sort((a, b) => order[a.impact] - order[b.impact] || a.minDistClosure - b.minDistClosure);
   return { stops, routes };
