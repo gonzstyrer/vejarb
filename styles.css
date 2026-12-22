@@ -285,13 +285,24 @@ label {
 
 input[type="text"],
 input[type="password"],
-select {
+select,
+textarea {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   font-size: 0.9rem;
+  font-family: inherit;
   background: #fff;
+}
+
+textarea {
+  resize: vertical;
+}
+
+.extra-info-row {
+  margin-top: 12px;
+  margin-bottom: 4px;
 }
 
 .input-group {

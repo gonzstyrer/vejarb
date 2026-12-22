@@ -234,6 +234,8 @@ async function runAiAnalysis(localKey) {
   const aiBox = $('ai-box');
   aiBox.textContent = '🤖 Analyserer skilteplan med Gemini...';
   aiBox.classList.remove('hidden');
+  const extraInfo = $('extra-info-input')?.value.trim() || '';
+  const combinedText = [state.extractedText, extraInfo ? `Ekstra info: ${extraInfo}` : ''].filter(Boolean).join('\n');
   try {
     let info;
     if (state.hasServerApi) {
@@ -246,7 +248,7 @@ async function runAiAnalysis(localKey) {
         body: JSON.stringify({
           imageBase64: state.imageBase64,
           mimeType: state.imageMime,
-          extractedText: state.extractedText,
+          extractedText: combinedText,
         }),
       });
       if (!resp.ok) throw new Error((await resp.json()).error || 'AI-fejl');
@@ -256,7 +258,7 @@ async function runAiAnalysis(localKey) {
         localKey,
         state.imageBase64,
         state.imageMime,
-        state.extractedText,
+        combinedText,
         (model) => {
           aiBox.textContent = `🤖 Analyserer skilteplan med ${model}...`;
         }
@@ -307,7 +309,9 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
 \`\`\``;
 
 $('btn-copy-copilot-prompt').addEventListener('click', async () => {
-  await navigator.clipboard.writeText(COPILOT_PROMPT);
+  const extraInfo = $('extra-info-input')?.value.trim() || '';
+  const fullPrompt = extraInfo ? `${COPILOT_PROMPT}\n\nYderligere info: ${extraInfo}` : COPILOT_PROMPT;
+  await navigator.clipboard.writeText(fullPrompt);
   setStatus('Prompt kopieret! Indsæt den i M365 Copilot sammen med din skilteplan.');
 });
 
@@ -722,9 +726,11 @@ function renderResults(data) {
 $('btn-copy-report').addEventListener('click', async () => {
   if (!state.lastResult) return;
   const labels = { direct: 'DIREKTE BERØRT', indirect: 'INDIREKTE / NÆR', unaffected: 'IKKE BERØRT' };
+  const extraInfo = $('extra-info-input')?.value.trim() || '';
   const lines = [
     `Vejarbejde rutetjek (${state.lat.toFixed(6)}, ${state.lon.toFixed(6)})`,
     state.aiInfo?.closedDescription ? `Spærring: ${state.aiInfo.closedDescription}` : '',
+    extraInfo ? `Yderligere info: ${extraInfo}` : '',
     '',
     ...state.lastResult.routes.map(
       (r) => `- [${labels[r.impact]}] ${r.lineName} → ${r.dirTxt} (afstand: ${r.minDistClosure} m)`
