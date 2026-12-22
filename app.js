@@ -277,6 +277,16 @@ function extractCoordsFromText(txt) {
   return null;
 }
 
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
 // Handle PDF or image upload
 async function handleFile(file) {
   if (!file) return;
@@ -298,16 +308,21 @@ async function handleFile(file) {
       const pdf = await pdfjs.getDocument({ data: buf }).promise;
       const page = await pdf.getPage(1);
       const baseVp = page.getViewport({ scale: 1 });
-      const scale = Math.min(1.5, 1800 / Math.max(baseVp.width, baseVp.height, 1));
+      const scale = Math.min(2.0, 2600 / Math.max(baseVp.width, baseVp.height, 1));
       const viewport = page.getViewport({ scale });
       const canvas = document.createElement('canvas');
       canvas.width = viewport.width;
       canvas.height = viewport.height;
       await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
       $('plan-preview-img').src = dataUrl;
-      state.imageBase64 = dataUrl.split(',')[1];
-      state.imageMime = 'image/jpeg';
+      if (buf.byteLength <= 4 * 1024 * 1024) {
+        state.imageBase64 = arrayBufferToBase64(buf);
+        state.imageMime = 'application/pdf';
+      } else {
+        state.imageBase64 = dataUrl.split(',')[1];
+        state.imageMime = 'image/jpeg';
+      }
 
       const textContent = await page.getTextContent();
       state.extractedText = textContent.items.map((i) => i.str).join(' ');
@@ -455,6 +470,7 @@ function getAiLessonsPromptBlock() {
 
 function renderAiBox(info, labelPrefix, locatedVia = '') {
   const aiBox = $('ai-box');
+  const signsText = Array.isArray(info.signsFound) && info.signsFound.length ? info.signsFound.join(', ') : '';
   aiBox.innerHTML = `
     <strong>${labelPrefix} (${info.title || 'Skilteplan'}):</strong><br/>
     ${info.address ? `<b>Adresse:</b> ${info.address}<br/>` : ''}
@@ -462,6 +478,7 @@ function renderAiBox(info, labelPrefix, locatedVia = '') {
     ${info.closedDescription ? `<b>Strækning:</b> ${info.closedDescription}<br/>` : ''}
     ${info.detourDescription ? `<b>Omkørsel:</b> ${info.detourDescription}<br/>` : ''}
     ${info.blindVejInfo ? `<b>Blind vej:</b> ${info.blindVejInfo}<br/>` : ''}
+    ${signsText ? `<b>Fundne skilte:</b> ${signsText}<br/>` : ''}
     <b>Kortpunkt:</b> ${locatedVia ? `📍 ${locatedVia}` : '⚠️ Ikke fundet automatisk — søg adresse i trin 2'}
   `;
   aiBox.classList.remove('hidden');
@@ -494,6 +511,12 @@ $('btn-clear-lessons').addEventListener('click', () => {
   setStatus('AI-hukommelsen er nulstillet.');
 });
 
+const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
+- C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44-spærrebomme eller rød markering = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
+- L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
+- O41 / gule skilte med sort pil eller gul linje = OMKØRSEL ("detourDescription") — må IKKE forveksles med selve spærringen.
+- Tegningshoved / tekstboks i hjørnet indeholder typisk projektnavn ("title") og adresse/vej/postnr./by ("address").`;
+
 const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JSON-kodeblok i dette format (ingen ekstra forklaring):
 \`\`\`json
 {
@@ -501,12 +524,14 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
   "address": "vejnavn + evt. husnr + postnr + by",
   "lat": null,
   "lon": null,
+  "signsFound": ["kort liste over hvilke skilte du ser og hvor"],
   "closedStreet": "navn på spærret vej",
   "closedDescription": "præcis strækning der er fysisk spærret (fra-til)",
   "detourDescription": "gul omkørsel hvis vist, ellers tom streng",
   "blindVejInfo": "hvor der er skiltet med blind vej"
 }
 \`\`\`
+${DANISH_SIGNS_GUIDE}
 VIGTIGT: "lat" og "lon" må KUN udfyldes hvis præcise GPS-koordinater står skrevet direkte på planen — ellers skal de være null.`;
 
 $('btn-copy-copilot-prompt').addEventListener('click', async () => {
@@ -590,8 +615,10 @@ async function listGeminiFlashModels(apiKey) {
 async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress) {
   const lessonsBlock = getAiLessonsPromptBlock();
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
-{"title":"","address":"","lat":null,"lon":null,"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
+{"title":"","address":"","lat":null,"lon":null,"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
+${DANISH_SIGNS_GUIDE}
 VIGTIGT:
+- List først konkrete skilte du ser på tegningen i "signsFound" (fx "C21 ved Tingvej 4", "L11 ved Hadsundvej").
 - "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!
 - Udfyld "address" så præcist som muligt ("vejnavn + evt. husnr + postnr + by") ud fra tekstboks, vejskilte og kort.
 ${lessonsBlock}
