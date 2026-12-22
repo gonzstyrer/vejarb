@@ -332,22 +332,54 @@ $('copilot-paste-input').addEventListener('paste', () => {
   setTimeout(() => applyCopilotText($('copilot-paste-input').value), 50);
 });
 
+async function pickGeminiFlashModel(apiKey) {
+  const resp = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+  );
+  if (!resp.ok) return 'gemini-2.5-flash';
+  const data = await resp.json();
+  const candidates = (data.models || []).filter(
+    (m) =>
+      Array.isArray(m.supportedGenerationMethods) &&
+      m.supportedGenerationMethods.includes('generateContent') &&
+      /gemini/i.test(m.name) &&
+      /flash/i.test(m.name) &&
+      !/image|tts|audio|live|thinking/i.test(m.name)
+  );
+  // Prefer newest stable flash model
+  candidates.sort((a, b) => b.name.localeCompare(a.name));
+  return candidates[0]?.name?.replace(/^models\//, '') || 'gemini-2.5-flash';
+}
+
 async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText) {
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
 {"title":"","address":"","lat":null,"lon":null,"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${extractedText ? `PDF-tekst: ${extractedText.slice(0, 2500)}` : ''}`;
-  const resp = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mimeType, data: imageBase64 } }] }],
-        generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
-      }),
-    }
-  );
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const bodyStr = JSON.stringify({
+    contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mimeType, data: imageBase64 } }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
+  });
+
+  const tryModel = async (model) => {
+    return fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyStr }
+    );
+  };
+
+  let resp = await tryModel('gemini-2.5-flash');
+  if (resp.status === 404) {
+    const discovered = await pickGeminiFlashModel(apiKey);
+    resp = await tryModel(discovered);
+  }
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const errData = await resp.json();
+      if (errData?.error?.message) detail += `: ${errData.error.message}`;
+    } catch {}
+    throw new Error(detail);
+  }
   const data = await resp.json();
   return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
 }

@@ -382,8 +382,7 @@ Udtræk følgende som ren JSON (uden markdown-kodeblok):
 }
 ${extractedText ? `\nUdtrukket PDF-tekst fra dokumentet:\n${extractedText.slice(0, 3000)}` : ''}`;
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`;
-  const body = {
+  const bodyStr = JSON.stringify({
     contents: [
       {
         parts: [
@@ -393,14 +392,41 @@ ${extractedText ? `\nUdtrukket PDF-tekst fra dokumentet:\n${extractedText.slice(
       },
     ],
     generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
-  };
-
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30_000),
   });
+
+  const callModel = (model) =>
+    fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: bodyStr,
+        signal: AbortSignal.timeout(30_000),
+      }
+    );
+
+  let resp = await callModel('gemini-2.5-flash');
+  if (resp.status === 404) {
+    const listResp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
+    );
+    if (listResp.ok) {
+      const listData = await listResp.json();
+      const candidates = (listData.models || [])
+        .filter(
+          (m) =>
+            Array.isArray(m.supportedGenerationMethods) &&
+            m.supportedGenerationMethods.includes('generateContent') &&
+            /gemini/i.test(m.name) &&
+            /flash/i.test(m.name) &&
+            !/image|tts|audio|live|thinking/i.test(m.name)
+        )
+        .sort((a, b) => b.name.localeCompare(a.name));
+      if (candidates[0]) {
+        resp = await callModel(candidates[0].name.replace(/^models\//, ''));
+      }
+    }
+  }
 
   if (!resp.ok) {
     const errTxt = await resp.text();
