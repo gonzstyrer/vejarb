@@ -126,6 +126,30 @@ body {
 .dot.green { background: var(--green); }
 .dot.blue { background: #2563eb; }
 
+.sign-marker-wrap {
+  background: transparent;
+  border: none;
+}
+
+.sign-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+  white-space: nowrap;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
+  border: 2px solid #fff;
+  transform: translate(-50%, -50%);
+}
+
+.sign-pill.o45 { background: #dc2626; }
+.sign-pill.blind { background: #1d4ed8; }
+.sign-pill.detour { background: #d97706; color: #111827; border-color: #111827; }
+
 .card {
   background: var(--card);
   border: 1px solid var(--border);

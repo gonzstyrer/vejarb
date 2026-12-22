@@ -33,6 +33,7 @@ L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
 
 const layerCenter = L.layerGroup().addTo(map);
 const layerDraw = L.layerGroup().addTo(map);
+const layerSigns = L.layerGroup().addTo(map);
 const layerStops = L.layerGroup().addTo(map);
 const layerRoutes = L.layerGroup().addTo(map);
 
@@ -201,6 +202,7 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '') {
   if (!ptsA.length || !ptsB.length) return null;
 
   let bestA = null;
+  let bestB = null;
   let bestDist2 = Infinity;
   const cosLat = Math.cos((ptsA[0][0] * Math.PI) / 180);
   for (const a of ptsA) {
@@ -211,13 +213,14 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '') {
       if (d2 < bestDist2) {
         bestDist2 = d2;
         bestA = a;
+        bestB = b;
       }
     }
   }
-  if (!bestA || bestDist2 > 1000 * 1000) return null;
+  if (!bestA || !bestB || bestDist2 > 1000 * 1000) return null;
   return {
-    lat: bestA[0],
-    lon: bestA[1],
+    lat: (bestA[0] + bestB[0]) / 2,
+    lon: (bestA[1] + bestB[1]) / 2,
     label: `${roadA} & ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
   };
 }
@@ -252,7 +255,19 @@ async function geocodeSingleQuery(q, cityPart = '') {
   return null;
 }
 
+function addSignMarker(lat, lon, kind, badgeText, titleText) {
+  const icon = L.divIcon({
+    className: 'sign-marker-wrap',
+    html: `<span class="sign-pill ${kind}">${badgeText}</span>`,
+    iconSize: [0, 0],
+  });
+  L.marker([lat, lon], { icon })
+    .addTo(layerSigns)
+    .bindPopup(`<b>${badgeText}</b><br/>${titleText}`);
+}
+
 async function locateFromAiInfo(info) {
+  layerSigns.clearLayers();
   const rawAddr = (info?.address || '').trim();
   const rawTitle = (info?.title || '').trim();
   const street = (info?.closedStreet || '').trim();
@@ -266,28 +281,44 @@ async function locateFromAiInfo(info) {
   const closureLocs = Array.isArray(info?.closureLocations)
     ? info.closureLocations.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 6)
     : [];
+  const blindLocs = Array.isArray(info?.blindVejLocations)
+    ? info.blindVejLocations.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 6)
+    : [];
+  const detourLocs = Array.isArray(info?.detourLocations)
+    ? info.detourLocations.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 6)
+    : [];
 
-  if (closureLocs.length) {
-    const o45Points = [];
-    for (const loc of closureLocs) {
-      const hit = await geocodeSingleQuery(loc, cityPart);
-      if (hit) o45Points.push(hit);
+  const o45Points = [];
+  for (const loc of closureLocs) {
+    const hit = await geocodeSingleQuery(loc, cityPart);
+    if (hit) {
+      o45Points.push(hit);
+      addSignMarker(hit.lat, hit.lon, 'o45', '⛔ O45', loc);
     }
-    if (o45Points.length === 1) {
-      $('address-input').value = o45Points[0].label;
-      setCenter(o45Points[0].lat, o45Points[0].lon, true);
-      return `O45-skilt via ${o45Points[0].via} (${o45Points[0].label})`;
-    }
-    if (o45Points.length >= 2) {
-      const avgLat = o45Points.reduce((s, p) => s + p.lat, 0) / o45Points.length;
-      const avgLon = o45Points.reduce((s, p) => s + p.lon, 0) / o45Points.length;
-      $('address-input').value = o45Points[0].label;
-      setCenter(avgLat, avgLon, false);
-      state.closurePts = o45Points.map((p) => [Number(p.lat.toFixed(6)), Number(p.lon.toFixed(6))]);
-      redrawUserLines();
-      map.fitBounds(L.latLngBounds(state.closurePts), { padding: [50, 50], maxZoom: 16 });
-      return `${o45Points.length} O45-skilte (spærret strækning tegnet)`;
-    }
+  }
+  for (const loc of blindLocs) {
+    const hit = await geocodeSingleQuery(loc, cityPart);
+    if (hit) addSignMarker(hit.lat, hit.lon, 'blind', '🔵 Blind vej', loc);
+  }
+  for (const loc of detourLocs) {
+    const hit = await geocodeSingleQuery(loc, cityPart);
+    if (hit) addSignMarker(hit.lat, hit.lon, 'detour', '🟡 Omkørsel', loc);
+  }
+
+  if (o45Points.length === 1) {
+    $('address-input').value = o45Points[0].label;
+    setCenter(o45Points[0].lat, o45Points[0].lon, true);
+    return `O45-skilt via ${o45Points[0].via} (${o45Points[0].label})`;
+  }
+  if (o45Points.length >= 2) {
+    const avgLat = o45Points.reduce((s, p) => s + p.lat, 0) / o45Points.length;
+    const avgLon = o45Points.reduce((s, p) => s + p.lon, 0) / o45Points.length;
+    $('address-input').value = o45Points[0].label;
+    setCenter(avgLat, avgLon, false);
+    state.closurePts = o45Points.map((p) => [Number(p.lat.toFixed(6)), Number(p.lon.toFixed(6))]);
+    redrawUserLines();
+    map.fitBounds(L.latLngBounds(state.closurePts), { padding: [60, 60], maxZoom: 16 });
+    return `${o45Points.length} O45-skilte tegnet på kortet`;
   }
 
   if (state.pdfCoords) {
@@ -656,6 +687,8 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
   "lat": null,
   "lon": null,
   "closureLocations": ["præcis adresse/husnr eller vejkryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
+  "blindVejLocations": ["adresse eller vejkryds for hvert blind vej-skilt (E18/L11/E16)"],
+  "detourLocations": ["adresse eller vejkryds for hvert gult omkørselsskilt (F14/O41)"],
   "signsFound": ["kort liste over hvilke skilte du ser og hvor"],
   "closedStreet": "navn på spærret vej",
   "closedDescription": "præcis strækning der er fysisk spærret (fra-til)",
@@ -747,12 +780,13 @@ async function listGeminiFlashModels(apiKey) {
 async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress) {
   const lessonsBlock = getAiLessonsPromptBlock();
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
-{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
+{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"blindVejLocations":[],"detourLocations":[],"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${DANISH_SIGNS_GUIDE}
 VIGTIGT:
 - Start med at finde ALLE O45-spærrebomme (og C21) visuelt på selve korttegningen. Følg stregen/pilen fra hvert skilt ind på den vej, det gælder for, og aflæs vejnavnet direkte på kortet.
 - List konkrete skilte og præcis hvor pilen peger hen i "signsFound" (fx "O45 ved Skovvej/Slotsgade", "O45 ved Skovvej/Lærkevej").
 - Skriv hvert O45-skilts placering (nærmeste kryds "Vej A & Vej B, postnr by" eller husnr.) i "closureLocations".
+- Skriv også placeringer for blind vej-skilte (E18/L11/E16) i "blindVejLocations" og gule omkørselsskilte (F14/O41) i "detourLocations", så de kan tegnes på kortet.
 - Lad IKKE projektets titel bestemme "closedStreet" eller "address" — brug kun titlen til by og postnummer, og sæt "closedStreet"/"address" ud fra hvor O45-skiltene faktisk sidder.
 - "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!
 ${lessonsBlock}
@@ -828,6 +862,7 @@ $('btn-clear-file').addEventListener('click', (e) => {
   $('ai-box').classList.add('hidden');
   $('ai-learn-box').classList.add('hidden');
   $('ai-action-row').classList.add('hidden');
+  layerSigns.clearLayers();
   state.imageBase64 = null;
   state.pdfCoords = null;
 });
