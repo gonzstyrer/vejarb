@@ -305,6 +305,7 @@ async function handleFile(file) {
       const pdfjs = await import(PDFJS_CDN);
       pdfjs.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
       const buf = await file.arrayBuffer();
+      const pdfBase64 = buf.byteLength <= 4 * 1024 * 1024 ? arrayBufferToBase64(buf) : null;
       const pdf = await pdfjs.getDocument({ data: buf }).promise;
       const page = await pdf.getPage(1);
       const baseVp = page.getViewport({ scale: 1 });
@@ -316,8 +317,8 @@ async function handleFile(file) {
       await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
       const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
       $('plan-preview-img').src = dataUrl;
-      if (buf.byteLength <= 4 * 1024 * 1024) {
-        state.imageBase64 = arrayBufferToBase64(buf);
+      if (pdfBase64) {
+        state.imageBase64 = pdfBase64;
         state.imageMime = 'application/pdf';
       } else {
         state.imageBase64 = dataUrl.split(',')[1];
