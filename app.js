@@ -226,8 +226,19 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '') {
   };
 }
 
+function normalizeGeoQuery(q) {
+  return (q || '')
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .replace(/\b(?:ud\s+for|omkring|cirka|ca\.?)\s+/gi, '')
+    .replace(/\bved\s+nr\.?\s*/gi, '')
+    .replace(/\bnr\.?\s*(\d+)/gi, '$1')
+    .replace(/\b(\d+[a-z]?)\s*[-–/]\s*\d+[a-z]?\b/gi, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 async function geocodeSingleQuery(q, cityPart = '') {
-  const clean = (q || '').replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+  const clean = normalizeGeoQuery(q);
   if (!clean) return null;
   const hasCity = /\b\d{4}\b|,/.test(clean);
   const full = !hasCity && cityPart ? `${clean}, ${cityPart}` : clean;
@@ -239,7 +250,7 @@ async function geocodeSingleQuery(q, cityPart = '') {
   if (splitMatch) {
     const roadA = splitMatch[1].trim();
     const roadB = splitMatch[2].trim();
-    if (roadA && roadB && !/^\d+$/.test(roadB)) {
+    if (roadA && roadB && !/^\d+[a-z]?$/i.test(roadB)) {
       const interHit = await geocodeIntersectionOSM(roadA, roadB, tailCity);
       if (interHit) return { ...interHit, via: 'OSM kryds' };
       const roadFallback =
@@ -257,6 +268,10 @@ async function geocodeSingleQuery(q, cityPart = '') {
 }
 
 async function locateFromAiInfo(info) {
+  state.closurePts = [];
+  state.detourPts = [];
+  redrawUserLines();
+
   const rawAddr = (info?.address || '').trim();
   const rawTitle = (info?.title || '').trim();
   const street = (info?.closedStreet || '').trim();
@@ -432,6 +447,9 @@ async function handleFile(file) {
   state.cropBase64 = null;
   state.cropMime = null;
   state.aiInfo = null;
+  state.closurePts = [];
+  state.detourPts = [];
+  redrawUserLines();
 
   if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
     setStatus('Indlæser PDF-skilteplan...');
@@ -772,7 +790,7 @@ ${DANISH_SIGNS_GUIDE}
 VIGTIGT:
 - Start med at finde ALLE O45-spærrebomme (og C21) visuelt på selve korttegningen. Følg stregen/pilen fra hvert skilt ind på den vej, det gælder for, og aflæs vejnavnet direkte på kortet.
 - List konkrete skilte og præcis hvor pilen peger hen i "signsFound" (fx "O45 ved Skovvej/Slotsgade", "O45 ved Skovvej/Lærkevej").
-- Skriv hvert O45-skilts placering (nærmeste kryds "Vej A & Vej B, postnr by" eller husnr.) i "closureLocations".
+- Skriv hvert O45-skilts placering i "closureLocations" som en REN søgbar adresse eller et rent kryds — fx "Rimmensgade 20, 9900 Frederikshavn" eller "Rimmensgade & Niels Mørchs Gade, 9900 Frederikshavn". Skriv ALDRIG ord som "ud for", "ca.", "omkring" eller intervaller som "nr. 20-25" i "closureLocations".
 - Lad IKKE projektets titel bestemme "closedStreet" eller "address" — brug kun titlen til by og postnummer, og sæt "closedStreet"/"address" ud fra hvor O45-skiltene faktisk sidder.
 - "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!${cropHint}
 ${lessonsBlock}
