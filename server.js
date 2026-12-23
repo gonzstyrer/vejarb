@@ -296,7 +296,40 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detour
 
   const jnyData = jidReqs.length ? await callHafasGate(jidReqs) : { svcResL: [] };
 
+  const polyLenM = (poly) => {
+    let s = 0;
+    for (let i = 1; i < poly.length; i++) {
+      const [ax, ay] = toMetersXY(poly[i - 1][0], poly[i - 1][1], lat);
+      const [bx, by] = toMetersXY(poly[i][0], poly[i][1], lat);
+      s += Math.hypot(bx - ax, by - ay);
+    }
+    return s;
+  };
+  const trimEnd = (poly, trimM, fromEnd) => {
+    if (poly.length < 2 || trimM <= 0) return poly;
+    const pts = fromEnd ? [...poly].reverse() : [...poly];
+    let rem = trimM;
+    while (pts.length >= 2 && rem > 0) {
+      const [ax, ay] = toMetersXY(pts[0][0], pts[0][1], lat);
+      const [bx, by] = toMetersXY(pts[1][0], pts[1][1], lat);
+      const seg = Math.hypot(bx - ax, by - ay);
+      if (seg <= rem) {
+        rem -= seg;
+        pts.shift();
+      } else {
+        const f = rem / seg;
+        pts[0] = [pts[0][0] + (pts[1][0] - pts[0][0]) * f, pts[0][1] + (pts[1][1] - pts[0][1]) * f];
+        rem = 0;
+      }
+    }
+    return fromEnd ? pts.reverse() : pts;
+  };
+
   const closurePoly = closedSegment.length ? closedSegment : [[lat, lon]];
+  const closureLen = closedSegment.length >= 2 ? polyLenM(closedSegment) : 0;
+  const trimInset = closureLen >= 35 ? 10 : closureLen >= 30 ? 6 : 0;
+  const coreClosurePoly =
+    trimInset > 0 ? trimEnd(trimEnd(closurePoly, trimInset, false), trimInset, true) : closurePoly;
   const results = [];
 
   (jnyData.svcResL || []).forEach((res, i) => {
@@ -313,14 +346,17 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detour
     });
 
     const minDistClosure = Math.round(minDistBetweenPolylines(fullPoly, closurePoly, lat));
+    const minDistCore =
+      trimInset > 0 ? Math.round(minDistBetweenPolylines(fullPoly, coreClosurePoly, lat)) : minDistClosure;
     let minDistDetour = Infinity;
     for (const det of detourSegments) {
       const d = minDistBetweenPolylines(fullPoly, det, lat);
       if (d < minDistDetour) minDistDetour = d;
     }
 
+    const isDirect = trimInset > 0 ? minDistCore <= 18 : minDistClosure <= 45;
     let impact = 'unaffected';
-    if (minDistClosure <= 45) {
+    if (isDirect) {
       impact = 'direct';
     } else if (minDistClosure <= 220 || minDistDetour <= 45) {
       impact = 'indirect';

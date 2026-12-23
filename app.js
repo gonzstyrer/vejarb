@@ -491,6 +491,39 @@ async function snapClosureLineToRoad(o45Points) {
   return fallback;
 }
 
+function polyLengthM(poly, refLat) {
+  let sum = 0;
+  for (let i = 1; i < poly.length; i++) {
+    const [ax, ay] = toMetersXY(poly[i - 1][0], poly[i - 1][1], refLat);
+    const [bx, by] = toMetersXY(poly[i][0], poly[i][1], refLat);
+    sum += Math.hypot(bx - ax, by - ay);
+  }
+  return sum;
+}
+
+function trimPolyEnd(poly, trimMeters, fromEnd, refLat) {
+  if (poly.length < 2 || trimMeters <= 0) return poly;
+  const pts = fromEnd ? [...poly].reverse() : [...poly];
+  let rem = trimMeters;
+  while (pts.length >= 2 && rem > 0) {
+    const [ax, ay] = toMetersXY(pts[0][0], pts[0][1], refLat);
+    const [bx, by] = toMetersXY(pts[1][0], pts[1][1], refLat);
+    const segLen = Math.hypot(bx - ax, by - ay);
+    if (segLen <= rem) {
+      rem -= segLen;
+      pts.shift();
+    } else {
+      const f = rem / segLen;
+      pts[0] = [
+        Number((pts[0][0] + (pts[1][0] - pts[0][0]) * f).toFixed(6)),
+        Number((pts[0][1] + (pts[1][1] - pts[0][1]) * f).toFixed(6)),
+      ];
+      rem = 0;
+    }
+  }
+  return fromEnd ? pts.reverse() : pts;
+}
+
 function normalizeGeoQuery(q) {
   return (q || '')
     .replace(/\s*\([^)]*\)\s*/g, ' ')
@@ -576,7 +609,7 @@ async function locateFromAiInfo(info) {
       if (isIntersectionQuery(closureLocs[i])) {
         const hit = await geocodeSingleQuery(closureLocs[i], cityPart, anchorPt);
         if (hit) {
-          results[i] = hit;
+          results[i] = { ...hit, isIntersection: true };
           if (!anchorPt) anchorPt = hit;
         }
       }
@@ -588,7 +621,14 @@ async function locateFromAiInfo(info) {
       return `O45-skilt via ${o45Points[0].via} (${o45Points[0].label})`;
     }
     if (o45Points.length >= 2) {
-      const snappedPts = await snapClosureLineToRoad(o45Points);
+      let snappedPts = await snapClosureLineToRoad(o45Points);
+      const refLat = snappedPts[0][0];
+      if (o45Points[0].isIntersection && polyLengthM(snappedPts, refLat) > 32) {
+        snappedPts = trimPolyEnd(snappedPts, 12, false, refLat);
+      }
+      if (o45Points[o45Points.length - 1].isIntersection && polyLengthM(snappedPts, refLat) > 32) {
+        snappedPts = trimPolyEnd(snappedPts, 12, true, refLat);
+      }
       const midPt = snappedPts[Math.floor(snappedPts.length / 2)];
       $('address-input').value = o45Points[0].label;
       setCenter(midPt[0], midPt[1], false);
@@ -1509,6 +1549,13 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
     ? await callHafasDirect(entries.map((r, i) => ({ meth: 'JourneyDetails', req: { jid: r.sampleJid, getPolyline: true }, id: String(i) })))
     : { svcResL: [] };
 
+  const closureLen = closedSegment.length >= 2 ? polyLengthM(closedSegment, lat) : 0;
+  const trimInset = closureLen >= 35 ? 10 : closureLen >= 30 ? 6 : 0;
+  const coreClosure =
+    trimInset > 0
+      ? trimPolyEnd(trimPolyEnd(closedSegment, trimInset, false, lat), trimInset, true, lat)
+      : closedSegment;
+
   const routes = await Promise.all(
     (jnyData.svcResL || []).map(async (res, i) => {
       const r = entries[i];
@@ -1520,8 +1567,10 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
       const localPoly = snappedNear.filter(([lt, ln]) => Math.hypot(...toMetersXY(lt - lat, ln - lon, lat)) < 4200);
       const polyForCheck = snappedNear.length ? snappedNear : fullPoly;
       const minDistClosure = minDistToTarget(polyForCheck, closedSegment, lat);
+      const minDistCore = trimInset > 0 ? minDistToTarget(polyForCheck, coreClosure, lat) : minDistClosure;
       const minDistDetour = detourSegments.length ? minDistToTarget(polyForCheck, detourSegments[0], lat) : null;
-      const impact = minDistClosure <= 45 ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
+      const isDirect = trimInset > 0 ? minDistCore <= 18 : minDistClosure <= 45;
+      const impact = isDirect ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
       const stopNames = (res.res?.journey?.stopL || []).map((s) => locs[s.locX]?.name).filter(Boolean);
       const depObj = {};
       for (const [k, v] of r.departures) depObj[k] = [...v].sort();
