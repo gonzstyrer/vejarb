@@ -65,7 +65,12 @@ function redrawUserLines() {
   if (state.closurePts.length > 1) {
     closurePoly = L.polyline(state.closurePts, { color: '#dc2626', weight: 6, opacity: 0.9 }).addTo(layerDraw);
   }
-  state.closurePts.forEach((pt, idx) => {
+  const handleIndices =
+    state.closurePts.length <= 2
+      ? state.closurePts.map((_, i) => i)
+      : [0, state.closurePts.length - 1];
+  handleIndices.forEach((idx) => {
+    const pt = state.closurePts[idx];
     const handle = L.marker(pt, {
       draggable: true,
       icon: L.divIcon({
@@ -76,16 +81,25 @@ function redrawUserLines() {
       }),
     })
       .addTo(layerDraw)
-      .bindTooltip(`Spærring punkt ${idx + 1} (træk for at flytte)`, { direction: 'top', offset: [0, -8] });
+      .bindTooltip(idx === 0 ? 'Spærring start (træk for at flytte)' : 'Spærring slut (træk for at flytte)', {
+        direction: 'top',
+        offset: [0, -8],
+      });
     handle.on('drag', () => {
       const p = handle.getLatLng();
-      state.closurePts[idx] = [Number(p.lat.toFixed(6)), Number(p.lng.toFixed(6))];
+      const moved = [Number(p.lat.toFixed(6)), Number(p.lng.toFixed(6))];
+      if (state.closurePts.length > 2) {
+        const other = state.closurePts[idx === 0 ? state.closurePts.length - 1 : 0];
+        state.closurePts = idx === 0 ? [moved, other] : [other, moved];
+        idx = idx === 0 ? 0 : 1;
+      } else {
+        state.closurePts[idx] = moved;
+      }
       if (closurePoly) closurePoly.setLatLngs(state.closurePts);
     });
     handle.on('dragend', () => {
-      const avgLat = state.closurePts.reduce((s, p) => s + p[0], 0) / state.closurePts.length;
-      const avgLon = state.closurePts.reduce((s, p) => s + p[1], 0) / state.closurePts.length;
-      setCenter(avgLat, avgLon, false);
+      const mid = state.closurePts[Math.floor(state.closurePts.length / 2)];
+      if (mid) setCenter(mid[0], mid[1], false);
     });
   });
   if (state.detourPts.length === 1) {
@@ -188,44 +202,72 @@ async function geocodeAddressNominatim(query) {
   return null;
 }
 
+const roadSegCache = new Map();
+
+async function fetchPhotonRoadPoints(query) {
+  try {
+    const res = await fetch(`https://photon.komoot.io/api/?limit=12&q=${encodeURIComponent(query)}`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    const pts = [];
+    for (const f of data.features || []) {
+      const [lon, lat] = f.geometry?.coordinates || [];
+      if (lat >= 54.4 && lat <= 58.0 && lon >= 7.5 && lon <= 15.5) {
+        const p = [lat, lon];
+        pts.push([p, p]);
+      }
+    }
+    return pts;
+  } catch {
+    return [];
+  }
+}
+
 async function fetchNominatimRoadSegments(query) {
+  const cacheKey = query.toLowerCase().trim();
+  if (roadSegCache.has(cacheKey)) return roadSegCache.get(cacheKey);
   try {
     const res = await fetch(
       `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&polygon_geojson=1&limit=40&q=${encodeURIComponent(query)}`,
       { headers: { accept: 'application/json' } }
     );
-    if (!res.ok) return [];
-    const items = await res.json();
-    const highways = items.filter((it) => it.class === 'highway');
-    const drivable = highways.filter(
-      (it) => !/^(footway|cycleway|path|steps|service|pedestrian|track|bus_stop|crossing)$/i.test(it.type || '')
-    );
-    const source = drivable.length ? drivable : highways.length ? highways : items;
-    const segs = [];
-    const addLine = (coords) => {
-      if (!Array.isArray(coords) || coords.length < 2) return;
-      for (let i = 0; i < coords.length - 1; i++) {
-        const a = coords[i];
-        const b = coords[i + 1];
-        if (typeof a?.[0] === 'number' && typeof b?.[0] === 'number') {
-          segs.push([[a[1], a[0]], [b[1], b[0]]]);
+    if (res.ok) {
+      const items = await res.json();
+      const highways = items.filter((it) => it.class === 'highway');
+      const drivable = highways.filter(
+        (it) => !/^(footway|cycleway|path|steps|service|pedestrian|track|bus_stop|crossing)$/i.test(it.type || '')
+      );
+      const source = drivable.length ? drivable : highways.length ? highways : items;
+      const segs = [];
+      const addLine = (coords) => {
+        if (!Array.isArray(coords) || coords.length < 2) return;
+        for (let i = 0; i < coords.length - 1; i++) {
+          const a = coords[i];
+          const b = coords[i + 1];
+          if (typeof a?.[0] === 'number' && typeof b?.[0] === 'number') {
+            segs.push([[a[1], a[0]], [b[1], b[0]]]);
+          }
         }
+      };
+      source.forEach((it) => {
+        const g = it.geojson;
+        if (g?.type === 'LineString') addLine(g.coordinates);
+        else if (g?.type === 'MultiLineString') (g.coordinates || []).forEach(addLine);
+        else if (g?.type === 'Polygon') (g.coordinates || []).forEach(addLine);
+        else if (Number.isFinite(Number(it.lat)) && Number.isFinite(Number(it.lon))) {
+          const p = [Number(it.lat), Number(it.lon)];
+          segs.push([p, p]);
+        }
+      });
+      if (segs.length) {
+        roadSegCache.set(cacheKey, segs);
+        return segs;
       }
-    };
-    source.forEach((it) => {
-      const g = it.geojson;
-      if (g?.type === 'LineString') addLine(g.coordinates);
-      else if (g?.type === 'MultiLineString') (g.coordinates || []).forEach(addLine);
-      else if (g?.type === 'Polygon') (g.coordinates || []).forEach(addLine);
-      else if (Number.isFinite(Number(it.lat)) && Number.isFinite(Number(it.lon))) {
-        const p = [Number(it.lat), Number(it.lon)];
-        segs.push([p, p]);
-      }
-    });
-    return segs;
-  } catch {
-    return [];
-  }
+    }
+  } catch {}
+  const photonSegs = await fetchPhotonRoadPoints(query);
+  if (photonSegs.length) roadSegCache.set(cacheKey, photonSegs);
+  return photonSegs;
 }
 
 function closestPointOnSegs(a1, a2, b1, b2, cosLat) {
@@ -258,23 +300,133 @@ function closestPointOnSegs(a1, a2, b1, b2, cosLat) {
     return { x: qx, y: qy, dist2: (px - qx) ** 2 + (py - qy) ** 2 };
   };
   const candidates = [
-    { ...proj(ax1, ay1, bx1, by1, bx2, by2), rx: ax1, ry: ay1 },
-    { ...proj(ax2, ay2, bx1, by1, bx2, by2), rx: ax2, ry: ay2 },
-    { ...proj(bx1, by1, ax1, ay1, ax2, ay2), rx: bx1, ry: by1 },
-    { ...proj(bx2, by2, ax1, ay1, ax2, ay2), rx: bx2, ry: by2 },
+    { ...proj(ax1, ay1, bx1, by1, bx2, by2), ax: ax1, ay: ay1 },
+    { ...proj(ax2, ay2, bx1, by1, bx2, by2), ax: ax2, ay: ay2 },
+    (() => { const r = proj(bx1, by1, ax1, ay1, ax2, ay2); return { ...r, ax: r.x, ay: r.y }; })(),
+    (() => { const r = proj(bx2, by2, ax1, ay1, ax2, ay2); return { ...r, ax: r.x, ay: r.y }; })(),
   ];
   candidates.sort((c1, c2) => c1.dist2 - c2.dist2);
   const best = candidates[0];
-  const [lat, lon] = fromXY((best.x + best.rx) / 2, (best.y + best.ry) / 2);
+  const [lat, lon] = fromXY(best.ax, best.ay);
   return { lat, lon, dist2: best.dist2 };
 }
 
-async function geocodeIntersectionOSM(roadA, roadB, cityHint = '') {
+function normStreetName(s) {
+  return (s || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9æøå]/g, '');
+}
+
+function distMeters(a, b) {
+  const cos = Math.cos(((a.lat + b.lat) * Math.PI) / 360);
+  return Math.hypot((a.lat - b.lat) * 111320, (a.lon - b.lon) * 111320 * cos);
+}
+
+async function findIntersectionViaOSRM(roadA, roadB, segsA, segsB, anchorPt = null) {
+  const samplePts = (segs) => {
+    const out = [];
+    for (const [p1, p2] of segs) {
+      const mid = { lat: (p1[0] + p2[0]) / 2, lon: (p1[1] + p2[1]) / 2 };
+      if (!out.some((o) => distMeters(o, mid) < 60)) out.push(mid);
+    }
+    return out.slice(0, 12);
+  };
+  const ptsA = samplePts(segsA);
+  const ptsB = samplePts(segsB);
+  if (!ptsA.length || !ptsB.length) return null;
+
+  let bestPair = null;
+  let bestScore = Infinity;
+  for (const a of ptsA) {
+    for (const b of ptsB) {
+      const dAB = distMeters(a, b);
+      const dAnchor = anchorPt ? (distMeters(a, anchorPt) + distMeters(b, anchorPt)) * 0.35 : 0;
+      const score = dAB + dAnchor;
+      if (score < bestScore) {
+        bestScore = score;
+        bestPair = [a, b];
+      }
+    }
+  }
+  if (!bestPair) return null;
+
+  const targetA = normStreetName(roadA);
+  const targetB = normStreetName(roadB);
+  const matches = (name, target) => {
+    const n = normStreetName(name);
+    return Boolean(n && target && (n === target || n.includes(target) || target.includes(n)));
+  };
+
+  const pairsToTry = [];
+  if (anchorPt) {
+    const nearB = [...ptsB].sort((p1, p2) => distMeters(p1, anchorPt) - distMeters(p2, anchorPt)).slice(0, 2);
+    for (const b of nearB) {
+      pairsToTry.push([anchorPt, b], [b, anchorPt]);
+    }
+  }
+  pairsToTry.push([bestPair[0], bestPair[1]], [bestPair[1], bestPair[0]]);
+
+  let bestHit = null;
+  for (const [p1, p2] of pairsToTry) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const url = `https://router.project-osrm.org/route/v1/driving/${p1.lon.toFixed(6)},${p1.lat.toFixed(6)};${p2.lon.toFixed(6)},${p2.lat.toFixed(6)}?overview=false&steps=true`;
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const data = await res.json();
+      const steps = data.routes?.[0]?.legs?.[0]?.steps || [];
+      for (let i = 1; i < steps.length; i++) {
+        const prev = steps[i - 1];
+        const curr = steps[i];
+        let hitLoc = null;
+        if (
+          (matches(prev.name, targetA) && matches(curr.name, targetB)) ||
+          (matches(prev.name, targetB) && matches(curr.name, targetA))
+        ) {
+          hitLoc = curr.maneuver?.location;
+        } else if (
+          i >= 2 &&
+          !prev.name &&
+          prev.distance < 40 &&
+          ((matches(steps[i - 2].name, targetA) && matches(curr.name, targetB)) ||
+            (matches(steps[i - 2].name, targetB) && matches(curr.name, targetA)))
+        ) {
+          hitLoc = curr.maneuver?.location;
+        }
+        if (Array.isArray(hitLoc) && hitLoc.length === 2) {
+          const cand = { lat: hitLoc[1], lon: hitLoc[0] };
+          if (!anchorPt) return cand;
+          if (!bestHit || distMeters(cand, anchorPt) < distMeters(bestHit, anchorPt)) {
+            bestHit = cand;
+          }
+          break;
+        }
+      }
+      if (bestHit && anchorPt && distMeters(bestHit, anchorPt) < 250) return bestHit;
+    } catch {}
+  }
+  return bestHit;
+}
+
+async function geocodeIntersectionOSM(roadA, roadB, cityHint = '', anchorPt = null) {
   const qA = cityHint ? `${roadA}, ${cityHint}` : `${roadA}, Danmark`;
   const qB = cityHint ? `${roadB}, ${cityHint}` : `${roadB}, Danmark`;
   const segsA = await fetchNominatimRoadSegments(qA);
   const segsB = await fetchNominatimRoadSegments(qB);
   if (!segsA.length || !segsB.length) return null;
+
+  const osrmHit = await findIntersectionViaOSRM(roadA, roadB, segsA, segsB, anchorPt);
+  if (osrmHit) {
+    return {
+      lat: osrmHit.lat,
+      lon: osrmHit.lon,
+      label: `${roadA} & ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
+    };
+  }
 
   let best = null;
   const cosLat = Math.cos((segsA[0][0][0] * Math.PI) / 180);
@@ -296,6 +448,49 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '') {
   };
 }
 
+async function snapClosureLineToRoad(o45Points) {
+  const fallback = o45Points.map((p) => [Number(p.lat.toFixed(6)), Number(p.lon.toFixed(6))]);
+  if (o45Points.length < 2) return fallback;
+  const pStart = o45Points[0];
+  const pEnd = o45Points[o45Points.length - 1];
+  const directDist = distMeters(pStart, pEnd);
+  if (directDist < 5 || directDist > 3000) return fallback;
+
+  const fetchRoute = async (pts) => {
+    try {
+      const coords = pts.map((p) => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(
+        `https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timer);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const route = data.routes?.[0];
+      if (!route?.geometry?.coordinates?.length) return null;
+      return {
+        dist: route.distance,
+        pts: route.geometry.coordinates.map(([ln, lt]) => [Number(lt.toFixed(6)), Number(ln.toFixed(6))]),
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const fwd = await fetchRoute(o45Points);
+  const rev = o45Points.length === 2 ? await fetchRoute([pEnd, pStart]) : null;
+  let best = fwd;
+  if (rev && (!best || rev.dist < best.dist)) {
+    best = { dist: rev.dist, pts: [...rev.pts].reverse() };
+  }
+  if (best && best.dist <= Math.max(directDist * 1.8, directDist + 120) && best.pts.length >= 2) {
+    return best.pts;
+  }
+  return fallback;
+}
+
 function normalizeGeoQuery(q) {
   return (q || '')
     .replace(/\s*\([^)]*\)\s*/g, ' ')
@@ -307,7 +502,15 @@ function normalizeGeoQuery(q) {
     .trim();
 }
 
-async function geocodeSingleQuery(q, cityPart = '') {
+function isIntersectionQuery(q) {
+  const clean = normalizeGeoQuery(q);
+  const commaIdx = clean.indexOf(',');
+  const mainPart = (commaIdx >= 0 ? clean.slice(0, commaIdx) : clean).trim();
+  const m = mainPart.match(/^(.+?)\s*(?:&|\/|\bog\b|\bved\b)\s*(.+)$/i);
+  return Boolean(m && m[1].trim() && m[2].trim() && !/^\d+[a-z]?$/i.test(m[2].trim()));
+}
+
+async function geocodeSingleQuery(q, cityPart = '', anchorPt = null) {
   const clean = normalizeGeoQuery(q);
   if (!clean) return null;
   const hasCity = /\b\d{4}\b|,/.test(clean);
@@ -321,7 +524,7 @@ async function geocodeSingleQuery(q, cityPart = '') {
     const roadA = splitMatch[1].trim();
     const roadB = splitMatch[2].trim();
     if (roadA && roadB && !/^\d+[a-z]?$/i.test(roadB)) {
-      const interHit = await geocodeIntersectionOSM(roadA, roadB, tailCity);
+      const interHit = await geocodeIntersectionOSM(roadA, roadB, tailCity, anchorPt);
       if (interHit) return { ...interHit, via: 'OSM kryds' };
       const roadFallback =
         (await geocodeAddressNominatim(`${roadA}${tailCity ? `, ${tailCity}` : ''}`)) ||
@@ -357,25 +560,42 @@ async function locateFromAiInfo(info) {
     : [];
 
   if (closureLocs.length) {
-    const o45Points = [];
-    for (const loc of closureLocs) {
-      const hit = await geocodeSingleQuery(loc, cityPart);
-      if (hit) o45Points.push(hit);
+    // Geocode exact addresses first so intersections can use them as an anchor point
+    const results = new Array(closureLocs.length).fill(null);
+    let anchorPt = null;
+    for (let i = 0; i < closureLocs.length; i++) {
+      if (!isIntersectionQuery(closureLocs[i])) {
+        const hit = await geocodeSingleQuery(closureLocs[i], cityPart, null);
+        if (hit) {
+          results[i] = hit;
+          if (!anchorPt) anchorPt = hit;
+        }
+      }
     }
+    for (let i = 0; i < closureLocs.length; i++) {
+      if (isIntersectionQuery(closureLocs[i])) {
+        const hit = await geocodeSingleQuery(closureLocs[i], cityPart, anchorPt);
+        if (hit) {
+          results[i] = hit;
+          if (!anchorPt) anchorPt = hit;
+        }
+      }
+    }
+    const o45Points = results.filter(Boolean);
     if (o45Points.length === 1) {
       $('address-input').value = o45Points[0].label;
       setCenter(o45Points[0].lat, o45Points[0].lon, true);
       return `O45-skilt via ${o45Points[0].via} (${o45Points[0].label})`;
     }
     if (o45Points.length >= 2) {
-      const avgLat = o45Points.reduce((s, p) => s + p.lat, 0) / o45Points.length;
-      const avgLon = o45Points.reduce((s, p) => s + p.lon, 0) / o45Points.length;
+      const snappedPts = await snapClosureLineToRoad(o45Points);
+      const midPt = snappedPts[Math.floor(snappedPts.length / 2)];
       $('address-input').value = o45Points[0].label;
-      setCenter(avgLat, avgLon, false);
-      state.closurePts = o45Points.map((p) => [Number(p.lat.toFixed(6)), Number(p.lon.toFixed(6))]);
+      setCenter(midPt[0], midPt[1], false);
+      state.closurePts = snappedPts;
       redrawUserLines();
-      map.fitBounds(L.latLngBounds(state.closurePts), { padding: [50, 50], maxZoom: 16 });
-      return `${o45Points.length} O45-skilte (spærret strækning tegnet)`;
+      map.fitBounds(L.latLngBounds(state.closurePts), { padding: [55, 55], maxZoom: 17 });
+      return `${o45Points.length} O45-skilte (spærret strækning tegnet langs vej)`;
     }
   }
 
