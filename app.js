@@ -650,6 +650,16 @@ async function locateFromAiInfo(info) {
   const closureLocs = Array.isArray(info?.closureLocations)
     ? info.closureLocations.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 6)
     : [];
+  const closedInters = Array.isArray(info?.closedIntersections)
+    ? info.closedIntersections
+        .map((s) => normStreetName(String(s || '').split(',')[0]))
+        .filter(Boolean)
+    : [];
+  const matchesClosedInter = (locStr) => {
+    if (!closedInters.length) return false;
+    const normLoc = normStreetName(String(locStr || '').split(',')[0]);
+    return Boolean(normLoc && closedInters.some((ci) => normLoc.includes(ci) || ci.includes(normLoc)));
+  };
 
   if (closureLocs.length) {
     // Geocode exact addresses first so intersections can use them as an anchor point
@@ -668,7 +678,11 @@ async function locateFromAiInfo(info) {
       if (isIntersectionQuery(closureLocs[i])) {
         const hit = await geocodeSingleQuery(closureLocs[i], cityPart, anchorPt);
         if (hit) {
-          results[i] = { ...hit, isIntersection: true };
+          results[i] = {
+            ...hit,
+            isIntersection: true,
+            isClosedIntersection: matchesClosedInter(closureLocs[i]),
+          };
           if (!anchorPt) anchorPt = hit;
         }
       }
@@ -683,10 +697,14 @@ async function locateFromAiInfo(info) {
       const orderedPts = orderPointsEndToEnd(o45Points);
       let snappedPts = await snapClosureLineToRoad(orderedPts);
       const refLat = snappedPts[0][0];
-      if (orderedPts[0].isIntersection && polyLengthM(snappedPts, refLat) > 32) {
+      if (orderedPts[0].isIntersection && !orderedPts[0].isClosedIntersection && polyLengthM(snappedPts, refLat) > 32) {
         snappedPts = trimPolyEnd(snappedPts, 12, false, refLat);
       }
-      if (orderedPts[orderedPts.length - 1].isIntersection && polyLengthM(snappedPts, refLat) > 32) {
+      if (
+        orderedPts[orderedPts.length - 1].isIntersection &&
+        !orderedPts[orderedPts.length - 1].isClosedIntersection &&
+        polyLengthM(snappedPts, refLat) > 32
+      ) {
         snappedPts = trimPolyEnd(snappedPts, 12, true, refLat);
       }
       const midPt = snappedPts[Math.floor(snappedPts.length / 2)];
@@ -1067,7 +1085,8 @@ $('btn-clear-lessons').addEventListener('click', () => {
 
 const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
 - HØJESTE PRIORITET — SKILTETS FAKTISKE PLACERING & PIL: Ignorér vejnavnet i projektets overskrift/titel, når du bestemmer "closedStreet" og "closureLocations"! Brug kun tegningshovedet/titlen til at finde BY og POSTNUMMER. Kig i stedet visuelt på selve kortet efter hvert O45- og C21-skilt, følg den tynde streg/pil fra skiltet ind på den konkrete vej, og aflæs vejnavnet langs PRÆCIS dén vej + de krydsende veje ved skiltet.
-- O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! Der kan være ét eller flere O45-skilte (typisk ét i hver ende af spærringen eller ved sideveje). Aflæs hvor pilen fra HVERT O45-skilt peger hen (fx "Skovvej & Slotsgade, 9330 Dronninglund" og "Skovvej & Lærkevej, 9330 Dronninglund", eller nærmeste husnummer) og skriv dem i "closureLocations".
+- O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! TÆL HVER ENESTE rød/hvide O45-bom på kortet — både vandrette og lodrette — OGSÅ hvis en O45-bom står lige under en gul F14-pil eller ved et vejnummer (fx "[585]") uden vejnavn lige ved siden af (følg i så fald vejnummeret/hovedvejen ud på hele planen for at finde vejnavnet, fx "Gærumvej"). Skriv alle O45-steder i "closureLocations".
+- ÅBENT VS. LUKKET KRYDS ("closedIntersections"): Hvis der kun står ÉN O45-bom på sidevejen før en hovedvej (fx på L.P. Houmøllers Vej før Gærumvej, eller på Rimmensgade før Rådhus Allé), er hovedvejen ÅBEN og skal IKKE i "closedIntersections". Hvis der derimod står TO O45-bomme i vinkel/på flere sider af selve krydset (fx både på tværvejen Elias Andersens Vej OG på L.P. Houmøllers Vej ved/syd for krydset), er SELVE KRYDSET spærret — skriv da krydset i "closedIntersections"!
 - RUNDT VEJARBEJDER-IKON (fx på NT-omlægningskort): Et rundt hvidt skilt med sort cirkel og en sort figur der graver med en skovl (ofte sammen med en rød/hvid spærrebom direkte på vejen) markerer PRÆCIS hvor spærringen/vejarbejdet er! Aflæs hvilket vejstykke det runde vejarbejder-ikon sidder på, og angiv de nærmeste RIGTIGE kryds på begge sider af ikonet (eller nærmeste husnummer/sted) i "closureLocations". Skriv KUN "Vej A & Vej B" hvis de to veje faktisk krydser hinanden på kortet (opfind ikke kryds med nærliggende landsbynavne).
 - C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller rød markering = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
 - L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
@@ -1082,6 +1101,7 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
   "lat": null,
   "lon": null,
   "closureLocations": ["præcis adresse/husnr eller vejkryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
+  "closedIntersections": ["kryds der selv er spærret af 2+ O45-bomme i vinkel (ellers tom liste [])"],
   "signsFound": ["kort liste over hvilke skilte du ser og hvor"],
   "closedStreet": "navn på spærret vej",
   "closedDescription": "præcis strækning der er fysisk spærret (fra-til)",
@@ -1176,12 +1196,13 @@ async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, on
     ? '\n- VIGTIGT OM BILLEDE 1 + BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Billede 2 er et skarpt zoom-udsnit af arbejdsområdet. Brug BILLEDE 2 til nøjagtigt at aflæse O45-skilte, pilene og vejnavnene — men tjek ALTID også BILLEDE 1 (hele planen) for yderligere O45-skilte længere oppe/nede ad vejen, som evt. blev skåret af i nærbilledet, så ALLE spærrings-ender kommer med i "closureLocations".'
     : '';
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
-{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
+{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${DANISH_SIGNS_GUIDE}
 VIGTIGT:
-- Start med at finde ALLE O45-spærrebomme, C21-skilte og runde sort/hvide vejarbejder-ikoner (figur med skovl, fx på NT-kort) visuelt på selve korttegningen. Følg eventuelle streger/pile ind på den vej, de gælder for, og aflæs vejnavnet direkte på kortet.
-- List konkrete skilte og præcis hvor de sidder i "signsFound" (fx "O45 ved Skovvej/Slotsgade", "Vejarbejder-ikon på Kvorupvej mellem Blokhusvej og Vesterhavsvej").
-- Skriv placeringen af hvert O45-skilt / vejarbejder-ikon i "closureLocations" som en REN søgbar adresse eller et rent RIGTIGT kryds — fx "Rimmensgade 20, 9900 Frederikshavn" eller "Kvorupvej & Blokhusvej, 9490 Pandrup". Skriv ALDRIG ord som "ud for", "ca.", "omkring", intervaller som "nr. 20-25", eller opfundne kryds der ikke mødes på kortet.
+- Start med at tælle ALLE rød/hvide O45-spærrebomme (både vandrette og lodrette — også dem lige under en gul F14-pil eller ved et vejnummer som [585]!), C21-skilte og runde sort/hvide vejarbejder-ikoner (figur med skovl, fx på NT-kort). Hvis en hovedvej ved en O45-bom kun viser et vejnummer (fx 585) i nærbilledet, så find vejens rigtige navn (fx Gærumvej) på billede 1 (hele planen).
+- List konkrete skilte og præcis hvor de sidder i "signsFound" (fx "O45 ved L.P. Houmøllers Vej/Gærumvej", "O45 ved Niels Hjørnes Vej", "2x O45 i krydset Elias Andersens Vej").
+- Skriv placeringen af hvert O45-skilt / vejarbejder-ikon i "closureLocations" som en REN søgbar adresse eller et rent RIGTIGT kryds — fx "Rimmensgade 20, 9900 Frederikshavn" eller "L.P. Houmøllers Vej & Gærumvej, 9900 Frederikshavn". Skriv ALDRIG ord som "ud for", "ca.", "omkring", intervaller som "nr. 20-25", eller opfundne kryds der ikke mødes på kortet.
+- Hvis 2+ O45-bomme står i vinkel omkring selve et kryds (så tværvejen også spærres i krydset), skriv da det kryds i "closedIntersections" (ellers lad "closedIntersections" være []).
 - Lad IKKE projektets titel bestemme "closedStreet" eller "address" — brug kun titlen til by og postnummer, og sæt "closedStreet"/"address" ud fra hvor O45-skiltene faktisk sidder.
 - "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!${cropHint}
 ${lessonsBlock}
