@@ -416,16 +416,39 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '', anchorPt = nu
   const qA = cityHint ? `${roadA}, ${cityHint}` : `${roadA}, Danmark`;
   const qB = cityHint ? `${roadB}, ${cityHint}` : `${roadB}, Danmark`;
   const segsA = await fetchNominatimRoadSegments(qA);
-  const segsB = await fetchNominatimRoadSegments(qB);
-  if (!segsA.length || !segsB.length) return null;
+  if (!segsA.length) return null;
+  let segsB = await fetchNominatimRoadSegments(qB);
+  const refA = { lat: segsA[0][0][0], lon: segsA[0][0][1] };
+  const nearRefA = (segs) => segs.filter(([p1]) => distMeters({ lat: p1[0], lon: p1[1] }, refA) < 12000);
+  segsB = nearRefA(segsB);
 
-  const osrmHit = await findIntersectionViaOSRM(roadA, roadB, segsA, segsB, anchorPt);
-  if (osrmHit) {
-    return {
-      lat: osrmHit.lat,
-      lon: osrmHit.lon,
-      label: `${roadA} & ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
-    };
+  // If roadB crosses a postal code border (e.g. 9490 Pandrup -> 9492 Blokhus), search without cityHint near roadA
+  if (!segsB.length && cityHint) {
+    segsB = nearRefA(await fetchNominatimRoadSegments(`${roadB}, Danmark`));
+  }
+  let usedPlaceFallback = false;
+  if (!segsB.length) {
+    const strippedB = roadB.replace(/(?:vej|gade|all[eé]|stræde|stien|vænget)$/i, '').trim();
+    if (strippedB && strippedB.length >= 3 && strippedB !== roadB) {
+      const qPlace = cityHint ? `${strippedB}, ${cityHint}` : `${strippedB}, Danmark`;
+      segsB = nearRefA(await fetchNominatimRoadSegments(qPlace));
+      if (!segsB.length && cityHint) {
+        segsB = nearRefA(await fetchNominatimRoadSegments(`${strippedB}, Danmark`));
+      }
+      if (segsB.length) usedPlaceFallback = true;
+    }
+  }
+  if (!segsB.length) return null;
+
+  if (!usedPlaceFallback) {
+    const osrmHit = await findIntersectionViaOSRM(roadA, roadB, segsA, segsB, anchorPt);
+    if (osrmHit) {
+      return {
+        lat: osrmHit.lat,
+        lon: osrmHit.lon,
+        label: `${roadA} & ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
+      };
+    }
   }
 
   let best = null;
@@ -440,7 +463,8 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '', anchorPt = nu
     }
     if (best && best.dist2 === 0) break;
   }
-  if (!best || best.dist2 > 1000 * 1000) return null;
+  const maxDist = usedPlaceFallback ? 2500 : 1000;
+  if (!best || best.dist2 > maxDist * maxDist) return null;
   return {
     lat: best.lat,
     lon: best.lon,
@@ -1008,6 +1032,7 @@ $('btn-clear-lessons').addEventListener('click', () => {
 const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
 - HØJESTE PRIORITET — SKILTETS FAKTISKE PLACERING & PIL: Ignorér vejnavnet i projektets overskrift/titel, når du bestemmer "closedStreet" og "closureLocations"! Brug kun tegningshovedet/titlen til at finde BY og POSTNUMMER. Kig i stedet visuelt på selve kortet efter hvert O45- og C21-skilt, følg den tynde streg/pil fra skiltet ind på den konkrete vej, og aflæs vejnavnet langs PRÆCIS dén vej + de krydsende veje ved skiltet.
 - O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! Der kan være ét eller flere O45-skilte (typisk ét i hver ende af spærringen eller ved sideveje). Aflæs hvor pilen fra HVERT O45-skilt peger hen (fx "Skovvej & Slotsgade, 9330 Dronninglund" og "Skovvej & Lærkevej, 9330 Dronninglund", eller nærmeste husnummer) og skriv dem i "closureLocations".
+- RUNDT VEJARBEJDER-IKON (fx på NT-omlægningskort): Et rundt hvidt skilt med sort cirkel og en sort figur der graver med en skovl (ofte sammen med en rød/hvid spærrebom direkte på vejen) markerer PRÆCIS hvor spærringen/vejarbejdet er! Aflæs hvilket vejstykke det runde vejarbejder-ikon sidder på, og angiv de nærmeste RIGTIGE kryds på begge sider af ikonet (eller nærmeste husnummer/sted) i "closureLocations". Skriv KUN "Vej A & Vej B" hvis de to veje faktisk krydser hinanden på kortet (opfind ikke kryds med nærliggende landsbynavne).
 - C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller rød markering = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
 - L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
 - O41 / gule skilte med sort pil eller gul linje = OMKØRSEL ("detourDescription") — må IKKE forveksles med selve spærringen.
@@ -1118,9 +1143,9 @@ async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, on
 {"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${DANISH_SIGNS_GUIDE}
 VIGTIGT:
-- Start med at finde ALLE O45-spærrebomme (og C21) visuelt på selve korttegningen. Følg stregen/pilen fra hvert skilt ind på den vej, det gælder for, og aflæs vejnavnet direkte på kortet.
-- List konkrete skilte og præcis hvor pilen peger hen i "signsFound" (fx "O45 ved Skovvej/Slotsgade", "O45 ved Skovvej/Lærkevej").
-- Skriv hvert O45-skilts placering i "closureLocations" som en REN søgbar adresse eller et rent kryds — fx "Rimmensgade 20, 9900 Frederikshavn" eller "Rimmensgade & Niels Mørchs Gade, 9900 Frederikshavn". Skriv ALDRIG ord som "ud for", "ca.", "omkring" eller intervaller som "nr. 20-25" i "closureLocations".
+- Start med at finde ALLE O45-spærrebomme, C21-skilte og runde sort/hvide vejarbejder-ikoner (figur med skovl, fx på NT-kort) visuelt på selve korttegningen. Følg eventuelle streger/pile ind på den vej, de gælder for, og aflæs vejnavnet direkte på kortet.
+- List konkrete skilte og præcis hvor de sidder i "signsFound" (fx "O45 ved Skovvej/Slotsgade", "Vejarbejder-ikon på Kvorupvej mellem Blokhusvej og Vesterhavsvej").
+- Skriv placeringen af hvert O45-skilt / vejarbejder-ikon i "closureLocations" som en REN søgbar adresse eller et rent RIGTIGT kryds — fx "Rimmensgade 20, 9900 Frederikshavn" eller "Kvorupvej & Blokhusvej, 9490 Pandrup". Skriv ALDRIG ord som "ud for", "ca.", "omkring", intervaller som "nr. 20-25", eller opfundne kryds der ikke mødes på kortet.
 - Lad IKKE projektets titel bestemme "closedStreet" eller "address" — brug kun titlen til by og postnummer, og sæt "closedStreet"/"address" ud fra hvor O45-skiltene faktisk sidder.
 - "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!${cropHint}
 ${lessonsBlock}
