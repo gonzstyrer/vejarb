@@ -197,7 +197,10 @@ async function fetchNominatimRoadSegments(query) {
     if (!res.ok) return [];
     const items = await res.json();
     const highways = items.filter((it) => it.class === 'highway');
-    const source = highways.length ? highways : items;
+    const drivable = highways.filter(
+      (it) => !/^(footway|cycleway|path|steps|service|pedestrian|track|bus_stop|crossing)$/i.test(it.type || '')
+    );
+    const source = drivable.length ? drivable : highways.length ? highways : items;
     const segs = [];
     const addLine = (coords) => {
       if (!Array.isArray(coords) || coords.length < 2) return;
