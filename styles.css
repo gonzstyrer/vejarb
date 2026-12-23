@@ -126,6 +126,26 @@ body {
 .dot.green { background: var(--green); }
 .dot.blue { background: #2563eb; }
 
+.closure-handle-wrap {
+  background: transparent;
+  border: none;
+}
+
+.closure-handle {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #dc2626;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  cursor: grab;
+}
+
+.closure-handle:active {
+  cursor: grabbing;
+}
+
 .card {
   background: var(--card);
   border: 1px solid var(--border);

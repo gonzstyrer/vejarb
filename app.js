@@ -61,11 +61,33 @@ function setCenter(lat, lon, pan = true) {
 
 function redrawUserLines() {
   layerDraw.clearLayers();
-  if (state.closurePts.length === 1) {
-    L.circleMarker(state.closurePts[0], { radius: 6, color: '#dc2626', fillOpacity: 0.9 }).addTo(layerDraw);
-  } else if (state.closurePts.length > 1) {
-    L.polyline(state.closurePts, { color: '#dc2626', weight: 6, opacity: 0.9 }).addTo(layerDraw);
+  let closurePoly = null;
+  if (state.closurePts.length > 1) {
+    closurePoly = L.polyline(state.closurePts, { color: '#dc2626', weight: 6, opacity: 0.9 }).addTo(layerDraw);
   }
+  state.closurePts.forEach((pt, idx) => {
+    const handle = L.marker(pt, {
+      draggable: true,
+      icon: L.divIcon({
+        className: 'closure-handle-wrap',
+        html: '<span class="closure-handle"></span>',
+        iconSize: [14, 14],
+        iconAnchor: [7, 7],
+      }),
+    })
+      .addTo(layerDraw)
+      .bindTooltip(`Spærring punkt ${idx + 1} (træk for at flytte)`, { direction: 'top', offset: [0, -8] });
+    handle.on('drag', () => {
+      const p = handle.getLatLng();
+      state.closurePts[idx] = [Number(p.lat.toFixed(6)), Number(p.lng.toFixed(6))];
+      if (closurePoly) closurePoly.setLatLngs(state.closurePts);
+    });
+    handle.on('dragend', () => {
+      const avgLat = state.closurePts.reduce((s, p) => s + p[0], 0) / state.closurePts.length;
+      const avgLon = state.closurePts.reduce((s, p) => s + p[1], 0) / state.closurePts.length;
+      setCenter(avgLat, avgLon, false);
+    });
+  });
   if (state.detourPts.length === 1) {
     L.circleMarker(state.detourPts[0], { radius: 6, color: '#d97706', fillOpacity: 0.9 }).addTo(layerDraw);
   } else if (state.detourPts.length > 1) {
@@ -166,62 +188,107 @@ async function geocodeAddressNominatim(query) {
   return null;
 }
 
-async function fetchNominatimRoadPoints(query) {
+async function fetchNominatimRoadSegments(query) {
   try {
     const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&polygon_geojson=1&limit=10&q=${encodeURIComponent(query)}`,
+      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&polygon_geojson=1&limit=40&q=${encodeURIComponent(query)}`,
       { headers: { accept: 'application/json' } }
     );
     if (!res.ok) return [];
     const items = await res.json();
-    const pts = [];
-    const collect = (c) => {
-      if (!Array.isArray(c)) return;
-      if (typeof c[0] === 'number' && typeof c[1] === 'number') {
-        pts.push([c[1], c[0]]);
-      } else {
-        c.forEach(collect);
+    const highways = items.filter((it) => it.class === 'highway');
+    const source = highways.length ? highways : items;
+    const segs = [];
+    const addLine = (coords) => {
+      if (!Array.isArray(coords) || coords.length < 2) return;
+      for (let i = 0; i < coords.length - 1; i++) {
+        const a = coords[i];
+        const b = coords[i + 1];
+        if (typeof a?.[0] === 'number' && typeof b?.[0] === 'number') {
+          segs.push([[a[1], a[0]], [b[1], b[0]]]);
+        }
       }
     };
-    items.forEach((it) => {
-      if (it.geojson?.coordinates) collect(it.geojson.coordinates);
+    source.forEach((it) => {
+      const g = it.geojson;
+      if (g?.type === 'LineString') addLine(g.coordinates);
+      else if (g?.type === 'MultiLineString') (g.coordinates || []).forEach(addLine);
+      else if (g?.type === 'Polygon') (g.coordinates || []).forEach(addLine);
       else if (Number.isFinite(Number(it.lat)) && Number.isFinite(Number(it.lon))) {
-        pts.push([Number(it.lat), Number(it.lon)]);
+        const p = [Number(it.lat), Number(it.lon)];
+        segs.push([p, p]);
       }
     });
-    return pts;
+    return segs;
   } catch {
     return [];
   }
 }
 
+function closestPointOnSegs(a1, a2, b1, b2, cosLat) {
+  const toXY = (p) => [p[1] * 111320 * cosLat, p[0] * 111320];
+  const fromXY = (x, y) => [y / 111320, x / (111320 * cosLat)];
+  const [ax1, ay1] = toXY(a1);
+  const [ax2, ay2] = toXY(a2);
+  const [bx1, by1] = toXY(b1);
+  const [bx2, by2] = toXY(b2);
+
+  // Check exact segment intersection first
+  const dax = ax2 - ax1, day = ay2 - ay1;
+  const dbx = bx2 - bx1, dby = by2 - by1;
+  const denom = dax * dby - day * dbx;
+  if (Math.abs(denom) > 1e-9) {
+    const t = ((bx1 - ax1) * dby - (by1 - ay1) * dbx) / denom;
+    const u = ((bx1 - ax1) * day - (by1 - ay1) * dax) / denom;
+    if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+      const [lat, lon] = fromXY(ax1 + t * dax, ay1 + t * day);
+      return { lat, lon, dist2: 0 };
+    }
+  }
+
+  // Otherwise check closest projection of each endpoint onto the other segment
+  const proj = (px, py, s1x, s1y, s2x, s2y) => {
+    const dx = s2x - s1x, dy = s2y - s1y;
+    const l2 = dx * dx + dy * dy;
+    const t = l2 > 0 ? Math.max(0, Math.min(1, ((px - s1x) * dx + (py - s1y) * dy) / l2)) : 0;
+    const qx = s1x + t * dx, qy = s1y + t * dy;
+    return { x: qx, y: qy, dist2: (px - qx) ** 2 + (py - qy) ** 2 };
+  };
+  const candidates = [
+    { ...proj(ax1, ay1, bx1, by1, bx2, by2), rx: ax1, ry: ay1 },
+    { ...proj(ax2, ay2, bx1, by1, bx2, by2), rx: ax2, ry: ay2 },
+    { ...proj(bx1, by1, ax1, ay1, ax2, ay2), rx: bx1, ry: by1 },
+    { ...proj(bx2, by2, ax1, ay1, ax2, ay2), rx: bx2, ry: by2 },
+  ];
+  candidates.sort((c1, c2) => c1.dist2 - c2.dist2);
+  const best = candidates[0];
+  const [lat, lon] = fromXY((best.x + best.rx) / 2, (best.y + best.ry) / 2);
+  return { lat, lon, dist2: best.dist2 };
+}
+
 async function geocodeIntersectionOSM(roadA, roadB, cityHint = '') {
   const qA = cityHint ? `${roadA}, ${cityHint}` : `${roadA}, Danmark`;
   const qB = cityHint ? `${roadB}, ${cityHint}` : `${roadB}, Danmark`;
-  const [ptsA, ptsB] = await Promise.all([
-    fetchNominatimRoadPoints(qA),
-    fetchNominatimRoadPoints(qB),
-  ]);
-  if (!ptsA.length || !ptsB.length) return null;
+  const segsA = await fetchNominatimRoadSegments(qA);
+  const segsB = await fetchNominatimRoadSegments(qB);
+  if (!segsA.length || !segsB.length) return null;
 
-  let bestA = null;
-  let bestDist2 = Infinity;
-  const cosLat = Math.cos((ptsA[0][0] * Math.PI) / 180);
-  for (const a of ptsA) {
-    for (const b of ptsB) {
-      const dy = (a[0] - b[0]) * 111320;
-      const dx = (a[1] - b[1]) * 111320 * cosLat;
-      const d2 = dx * dx + dy * dy;
-      if (d2 < bestDist2) {
-        bestDist2 = d2;
-        bestA = a;
+  let best = null;
+  const cosLat = Math.cos((segsA[0][0][0] * Math.PI) / 180);
+  for (const [a1, a2] of segsA) {
+    for (const [b1, b2] of segsB) {
+      const hit = closestPointOnSegs(a1, a2, b1, b2, cosLat);
+      if (!best || hit.dist2 < best.dist2) {
+        best = hit;
+        if (best.dist2 === 0) break;
       }
     }
+    if (best && best.dist2 === 0) break;
   }
-  if (!bestA || bestDist2 > 1000 * 1000) return null;
+  if (!best || best.dist2 > 1000 * 1000) return null;
   return {
-    lat: bestA[0],
-    lon: bestA[1],
+    lat: best.lat,
+    lon: best.lon,
     label: `${roadA} & ${roadB}${cityHint ? `, ${cityHint}` : ''}`,
   };
 }
