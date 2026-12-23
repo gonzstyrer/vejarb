@@ -480,6 +480,33 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '', anchorPt = nu
   };
 }
 
+function orderPointsEndToEnd(pts) {
+  if (pts.length <= 2) return pts;
+  let maxD = -1;
+  let iA = 0;
+  let iB = 1;
+  for (let i = 0; i < pts.length; i++) {
+    for (let j = i + 1; j < pts.length; j++) {
+      const d = distMeters(pts[i], pts[j]);
+      if (d > maxD) {
+        maxD = d;
+        iA = i;
+        iB = j;
+      }
+    }
+  }
+  const pA = pts[iA];
+  const pB = pts[iB];
+  const cos = Math.cos(((pA.lat + pB.lat) * Math.PI) / 360);
+  const dx = (pB.lon - pA.lon) * cos;
+  const dy = pB.lat - pA.lat;
+  return [...pts].sort((u, v) => {
+    const tu = (u.lon - pA.lon) * cos * dx + (u.lat - pA.lat) * dy;
+    const tv = (v.lon - pA.lon) * cos * dx + (v.lat - pA.lat) * dy;
+    return tu - tv;
+  });
+}
+
 async function snapClosureLineToRoad(o45Points) {
   const fallback = o45Points.map((p) => [Number(p.lat.toFixed(6)), Number(p.lon.toFixed(6))]);
   if (o45Points.length < 2) return fallback;
@@ -512,7 +539,7 @@ async function snapClosureLineToRoad(o45Points) {
   };
 
   const fwd = await fetchRoute(o45Points);
-  const rev = o45Points.length === 2 ? await fetchRoute([pEnd, pStart]) : null;
+  const rev = await fetchRoute([...o45Points].reverse());
   let best = fwd;
   if (rev && (!best || rev.dist < best.dist)) {
     best = { dist: rev.dist, pts: [...rev.pts].reverse() };
@@ -653,16 +680,17 @@ async function locateFromAiInfo(info) {
       return `O45-skilt via ${o45Points[0].via} (${o45Points[0].label})`;
     }
     if (o45Points.length >= 2) {
-      let snappedPts = await snapClosureLineToRoad(o45Points);
+      const orderedPts = orderPointsEndToEnd(o45Points);
+      let snappedPts = await snapClosureLineToRoad(orderedPts);
       const refLat = snappedPts[0][0];
-      if (o45Points[0].isIntersection && polyLengthM(snappedPts, refLat) > 32) {
+      if (orderedPts[0].isIntersection && polyLengthM(snappedPts, refLat) > 32) {
         snappedPts = trimPolyEnd(snappedPts, 12, false, refLat);
       }
-      if (o45Points[o45Points.length - 1].isIntersection && polyLengthM(snappedPts, refLat) > 32) {
+      if (orderedPts[orderedPts.length - 1].isIntersection && polyLengthM(snappedPts, refLat) > 32) {
         snappedPts = trimPolyEnd(snappedPts, 12, true, refLat);
       }
       const midPt = snappedPts[Math.floor(snappedPts.length / 2)];
-      $('address-input').value = o45Points[0].label;
+      $('address-input').value = orderedPts[0].label;
       setCenter(midPt[0], midPt[1], false);
       state.closurePts = snappedPts;
       redrawUserLines();
@@ -1145,7 +1173,7 @@ async function listGeminiFlashModels(apiKey) {
 async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress, cropBase64 = null, cropMime = 'image/jpeg') {
   const lessonsBlock = getAiLessonsPromptBlock();
   const cropHint = cropBase64
-    ? '\n- VIGTIGT OM BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Det andet billede er et skarpt zoom-udsnit af selve arbejdsområdet/spærringen. Brug billede 1 til overblik, by og postnummer, og brug BILLEDE 2 til meget nøjagtigt at aflæse O45-skiltene, følge deres henvisningspile/streger ind på den præcise vej og aflæse vejnavnene ved spærringen.'
+    ? '\n- VIGTIGT OM BILLEDE 1 + BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Billede 2 er et skarpt zoom-udsnit af arbejdsområdet. Brug BILLEDE 2 til nøjagtigt at aflæse O45-skilte, pilene og vejnavnene — men tjek ALTID også BILLEDE 1 (hele planen) for yderligere O45-skilte længere oppe/nede ad vejen, som evt. blev skåret af i nærbilledet, så ALLE spærrings-ender kommer med i "closureLocations".'
     : '';
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
 {"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
