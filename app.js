@@ -19,6 +19,10 @@ const state = {
   lastResult: null,
   imageBase64: null,
   imageMime: null,
+  previewDataUrl: null,
+  pdfPage: null,
+  cropBase64: null,
+  cropMime: null,
   extractedText: '',
   pdfCoords: null,
   aiInfo: null,
@@ -420,8 +424,13 @@ async function handleFile(file) {
   $('dropzone-preview').classList.remove('hidden');
   $('ai-box').classList.add('hidden');
   $('ai-learn-box').classList.add('hidden');
+  $('crop-preview-box').classList.add('hidden');
   state.extractedText = '';
   state.pdfCoords = null;
+  state.pdfPage = null;
+  state.previewDataUrl = null;
+  state.cropBase64 = null;
+  state.cropMime = null;
   state.aiInfo = null;
 
   if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
@@ -442,6 +451,8 @@ async function handleFile(file) {
       await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
       const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
       $('plan-preview-img').src = dataUrl;
+      state.previewDataUrl = dataUrl;
+      state.pdfPage = page;
       if (pdfBase64) {
         state.imageBase64 = pdfBase64;
         state.imageMime = 'application/pdf';
@@ -470,6 +481,8 @@ async function handleFile(file) {
       reader.onload = () => {
         const dataUrl = reader.result;
         $('plan-preview-img').src = dataUrl;
+        state.previewDataUrl = dataUrl;
+        state.pdfPage = null;
         state.imageBase64 = dataUrl.split(',')[1];
         state.imageMime = file.type || 'image/png';
         resolve();
@@ -522,6 +535,8 @@ async function runAiAnalysis(localKey) {
         body: JSON.stringify({
           imageBase64: state.imageBase64,
           mimeType: state.imageMime,
+          cropBase64: state.cropBase64,
+          cropMime: state.cropMime,
           extractedText: combinedText,
         }),
       });
@@ -534,8 +549,10 @@ async function runAiAnalysis(localKey) {
         state.imageMime,
         combinedText,
         (model) => {
-          aiBox.textContent = `🤖 Analyserer skilteplan med ${model}...`;
-        }
+          aiBox.textContent = `🤖 Analyserer skilteplan med ${model}${state.cropBase64 ? ' (inkl. nærbillede)' : ''}...`;
+        },
+        state.cropBase64,
+        state.cropMime
       );
     }
 
@@ -744,8 +761,11 @@ async function listGeminiFlashModels(apiKey) {
   }
 }
 
-async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress) {
+async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress, cropBase64 = null, cropMime = 'image/jpeg') {
   const lessonsBlock = getAiLessonsPromptBlock();
+  const cropHint = cropBase64
+    ? '\n- VIGTIGT OM BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Det andet billede er et skarpt zoom-udsnit af selve arbejdsområdet/spærringen. Brug billede 1 til overblik, by og postnummer, og brug BILLEDE 2 til meget nøjagtigt at aflæse O45-skiltene, følge deres henvisningspile/streger ind på den præcise vej og aflæse vejnavnene ved spærringen.'
+    : '';
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
 {"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${DANISH_SIGNS_GUIDE}
@@ -754,11 +774,18 @@ VIGTIGT:
 - List konkrete skilte og præcis hvor pilen peger hen i "signsFound" (fx "O45 ved Skovvej/Slotsgade", "O45 ved Skovvej/Lærkevej").
 - Skriv hvert O45-skilts placering (nærmeste kryds "Vej A & Vej B, postnr by" eller husnr.) i "closureLocations".
 - Lad IKKE projektets titel bestemme "closedStreet" eller "address" — brug kun titlen til by og postnummer, og sæt "closedStreet"/"address" ud fra hvor O45-skiltene faktisk sidder.
-- "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!
+- "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!${cropHint}
 ${lessonsBlock}
 ${extractedText ? `PDF-tekst:\n${extractedText.slice(0, 2500)}` : ''}`;
+  const parts = [
+    { text: prompt },
+    { inline_data: { mime_type: mimeType, data: imageBase64 } },
+  ];
+  if (cropBase64) {
+    parts.push({ inline_data: { mime_type: cropMime || 'image/jpeg', data: cropBase64 } });
+  }
   const bodyStr = JSON.stringify({
-    contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mimeType, data: imageBase64 } }] }],
+    contents: [{ parts }],
     generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
   });
 
@@ -806,7 +833,7 @@ ${extractedText ? `PDF-tekst:\n${extractedText.slice(0, 2500)}` : ''}`;
 // Drag & drop events
 const dropzone = $('dropzone');
 dropzone.addEventListener('click', (e) => {
-  if (e.target.id === 'btn-clear-file') return;
+  if (e.target.closest('button')) return;
   $('file-input').click();
 });
 $('file-input').addEventListener('change', (e) => handleFile(e.target.files[0]));
@@ -828,8 +855,141 @@ $('btn-clear-file').addEventListener('click', (e) => {
   $('ai-box').classList.add('hidden');
   $('ai-learn-box').classList.add('hidden');
   $('ai-action-row').classList.add('hidden');
+  $('crop-preview-box').classList.add('hidden');
   state.imageBase64 = null;
+  state.previewDataUrl = null;
+  state.pdfPage = null;
+  state.cropBase64 = null;
+  state.cropMime = null;
   state.pdfCoords = null;
+});
+
+// High-res Zoom/Crop modal for accurate sign & arrow reading
+let cropSel = null; // { nx, ny, nw, nh }
+let cropDragStart = null;
+
+function openCropModal(e) {
+  if (e) e.stopPropagation();
+  if (!state.previewDataUrl) return;
+  $('crop-stage-img').src = state.previewDataUrl;
+  cropSel = null;
+  cropDragStart = null;
+  $('crop-rect').classList.add('hidden');
+  $('btn-apply-crop').disabled = true;
+  $('crop-dialog').showModal();
+}
+
+$('btn-open-crop').addEventListener('click', openCropModal);
+$('btn-edit-crop').addEventListener('click', openCropModal);
+$('btn-cancel-crop').addEventListener('click', () => $('crop-dialog').close());
+$('btn-clear-crop').addEventListener('click', () => {
+  state.cropBase64 = null;
+  state.cropMime = null;
+  $('crop-preview-box').classList.add('hidden');
+  setStatus('Zoom-udsnit fjernet.');
+});
+
+const cropStage = $('crop-stage');
+const cropRectEl = $('crop-rect');
+
+function updateCropRectVisual(sel) {
+  cropRectEl.style.left = `${(sel.nx * 100).toFixed(2)}%`;
+  cropRectEl.style.top = `${(sel.ny * 100).toFixed(2)}%`;
+  cropRectEl.style.width = `${(sel.nw * 100).toFixed(2)}%`;
+  cropRectEl.style.height = `${(sel.nh * 100).toFixed(2)}%`;
+  cropRectEl.classList.remove('hidden');
+}
+
+cropStage.addEventListener('pointerdown', (e) => {
+  const rect = cropStage.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  cropStage.setPointerCapture(e.pointerId);
+  const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+  cropDragStart = { x, y };
+  cropSel = { nx: x, ny: y, nw: 0, nh: 0 };
+  updateCropRectVisual(cropSel);
+  $('btn-apply-crop').disabled = true;
+});
+
+cropStage.addEventListener('pointermove', (e) => {
+  if (!cropDragStart) return;
+  const rect = cropStage.getBoundingClientRect();
+  const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+  cropSel = {
+    nx: Math.min(cropDragStart.x, x),
+    ny: Math.min(cropDragStart.y, y),
+    nw: Math.abs(x - cropDragStart.x),
+    nh: Math.abs(y - cropDragStart.y),
+  };
+  updateCropRectVisual(cropSel);
+  $('btn-apply-crop').disabled = cropSel.nw < 0.02 || cropSel.nh < 0.02;
+});
+
+cropStage.addEventListener('pointerup', () => {
+  cropDragStart = null;
+});
+
+$('btn-apply-crop').addEventListener('click', async () => {
+  if (!cropSel || cropSel.nw < 0.02 || cropSel.nh < 0.02) return;
+  const applyBtn = $('btn-apply-crop');
+  applyBtn.disabled = true;
+  applyBtn.textContent = 'Gengiver nærbillede...';
+  try {
+    let cropDataUrl;
+    if (state.pdfPage) {
+      const baseVp = state.pdfPage.getViewport({ scale: 1 });
+      const cropBaseW = cropSel.nw * baseVp.width;
+      const cropBaseH = cropSel.nh * baseVp.height;
+      const scale = Math.max(2, Math.min(6, 1600 / Math.max(cropBaseW, cropBaseH, 1)));
+      const fullVp = state.pdfPage.getViewport({ scale });
+      const outW = Math.max(1, Math.round(cropSel.nw * fullVp.width));
+      const outH = Math.max(1, Math.round(cropSel.nh * fullVp.height));
+      const offsetX = -Math.round(cropSel.nx * fullVp.width);
+      const offsetY = -Math.round(cropSel.ny * fullVp.height);
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+      await state.pdfPage.render({
+        canvasContext: ctx,
+        viewport: fullVp,
+        transform: [1, 0, 0, 1, offsetX, offsetY],
+      }).promise;
+      cropDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+    } else {
+      const img = new Image();
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = state.previewDataUrl;
+      });
+      const sx = Math.round(cropSel.nx * img.naturalWidth);
+      const sy = Math.round(cropSel.ny * img.naturalHeight);
+      const sw = Math.max(1, Math.round(cropSel.nw * img.naturalWidth));
+      const sh = Math.max(1, Math.round(cropSel.nh * img.naturalHeight));
+      const targetScale = Math.min(2, 1600 / Math.max(sw, sh, 1));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(sw * targetScale));
+      canvas.height = Math.max(1, Math.round(sh * targetScale));
+      canvas.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      cropDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+    }
+    state.cropBase64 = cropDataUrl.split(',')[1];
+    state.cropMime = 'image/jpeg';
+    $('crop-preview-img').src = cropDataUrl;
+    $('crop-preview-box').classList.remove('hidden');
+    $('crop-dialog').close();
+    setStatus('Nærbillede valgt! Klik "Analysér skilteplan med Gemini" for at aflæse med ekstra skarphed.');
+  } catch (err) {
+    setStatus(`Kunne ikke lave zoom-udsnit: ${err.message}`, true);
+  } finally {
+    applyBtn.textContent = 'Brug udsnit';
+    applyBtn.disabled = false;
+  }
 });
 
 // Direct browser HAFAS fallback (for GitHub Pages)

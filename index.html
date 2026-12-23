@@ -9,7 +9,7 @@
       href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=20261222f" />
+    <link rel="stylesheet" href="styles.css?v=20261223a" />
   </head>
   <body>
     <header class="topbar">
@@ -46,7 +46,21 @@
               <img id="plan-preview-img" alt="Forhåndsvisning af skilteplan" />
               <div class="preview-meta">
                 <span id="plan-filename" class="filename"></span>
-                <button id="btn-clear-file" class="btn btn-small btn-ghost" type="button">Fjern</button>
+                <div class="preview-actions">
+                  <button id="btn-open-crop" class="btn btn-small btn-secondary" type="button">🔍 Zoom-udsnit</button>
+                  <button id="btn-clear-file" class="btn btn-small btn-ghost" type="button">Fjern</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="crop-preview-box" class="crop-preview-box hidden">
+            <img id="crop-preview-img" alt="Nærbillede af arbejdsområde" />
+            <div class="crop-preview-info">
+              <strong>🔍 Valgt nærbillede til AI</strong>
+              <span class="muted">Sendes i høj opløsning sammen med hele planen</span>
+              <div class="crop-preview-btns">
+                <button id="btn-edit-crop" class="btn btn-small btn-secondary" type="button">Ret udsnit</button>
+                <button id="btn-clear-crop" class="btn btn-small btn-ghost" type="button">Fjern udsnit</button>
               </div>
             </div>
           </div>
@@ -198,7 +212,27 @@
       </form>
     </dialog>
 
+    <!-- Crop / Zoom Modal -->
+    <dialog id="crop-dialog" class="modal modal-wide">
+      <div class="modal-card">
+        <h3>🔍 Marker arbejdsområdet (zoom-udsnit)</h3>
+        <p class="muted">
+          Klik og træk en rød firkant rundt om O45-skiltene, pilene og den spærrede vej. Udsnittet gengives i høj opløsning til AI'en.
+        </p>
+        <div class="crop-stage-outer">
+          <div id="crop-stage" class="crop-stage">
+            <img id="crop-stage-img" alt="Skilteplan til markering" draggable="false" />
+            <div id="crop-rect" class="crop-rect hidden"></div>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-apply-crop" class="btn btn-primary" type="button" disabled>Brug udsnit</button>
+          <button id="btn-cancel-crop" class="btn btn-ghost" type="button">Annuller</button>
+        </div>
+      </div>
+    </dialog>
+
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-    <script type="module" src="app.js?v=20261222q"></script>
+    <script type="module" src="app.js?v=20261223a"></script>
   </body>
 </html>

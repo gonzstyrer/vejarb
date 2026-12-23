@@ -361,12 +361,15 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detour
   return { stops, routes: results, dates: checkDates };
 }
 
-async function analyzePlanWithGemini({ imageBase64, mimeType, extractedText, apiKey }) {
+async function analyzePlanWithGemini({ imageBase64, mimeType, cropBase64, cropMime, extractedText, apiKey }) {
   const key = (apiKey || process.env.GEMINI_API_KEY || '').trim();
   if (!key) {
     throw new Error('Ingen Gemini API-nøgle angivet.');
   }
 
+  const cropHint = cropBase64
+    ? '\nVIGTIGT OM BILLEDE 2: Det andet billede er et højopløseligt nærbillede af arbejdsområdet/spærringen. Brug det til præcist at aflæse O45-skilte, henvisningspile og vejnavne.'
+    : '';
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan (fx fra skilteplanen.dk).
 Udtræk følgende som ren JSON (uden markdown-kodeblok):
 {
@@ -374,23 +377,25 @@ Udtræk følgende som ren JSON (uden markdown-kodeblok):
   "address": "adresse eller vej + by",
   "lat": <tal eller null hvis ikke synlig>,
   "lon": <tal eller null hvis ikke synlig>,
+  "closureLocations": ["præcis adresse eller kryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
+  "signsFound": ["kort liste over fundne skilte"],
   "closedStreet": "navn på den spærrede vej",
   "closedDescription": "præcis beskrivelse af hvilken strækning der er spærret (fra-til)",
   "detourDescription": "beskrivelse af gul omkørsel hvis vist, ellers tom streng",
   "blindVejInfo": "hvor der er skiltet med blind vej",
   "notes": "vigtige detaljer om kryds der stadig er åbne eller lukkede"
-}
+}${cropHint}
 ${extractedText ? `\nUdtrukket PDF-tekst fra dokumentet:\n${extractedText.slice(0, 3000)}` : ''}`;
 
+  const parts = [
+    { text: prompt },
+    { inline_data: { mime_type: mimeType || 'image/png', data: imageBase64 } },
+  ];
+  if (cropBase64) {
+    parts.push({ inline_data: { mime_type: cropMime || 'image/jpeg', data: cropBase64 } });
+  }
   const bodyStr = JSON.stringify({
-    contents: [
-      {
-        parts: [
-          { text: prompt },
-          { inline_data: { mime_type: mimeType || 'image/png', data: imageBase64 } },
-        ],
-      },
-    ],
+    contents: [{ parts }],
     generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
   });
 
