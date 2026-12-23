@@ -204,18 +204,22 @@ async function geocodeAddressNominatim(query) {
 
 const roadSegCache = new Map();
 
-async function fetchPhotonRoadPoints(query) {
+async function fetchPhotonRoadPoints(query, nearPt = null) {
   try {
-    const res = await fetch(`https://photon.komoot.io/api/?limit=12&q=${encodeURIComponent(query)}`);
+    const bias = nearPt ? `&lat=${nearPt.lat.toFixed(4)}&lon=${nearPt.lon.toFixed(4)}` : '';
+    const res = await fetch(`https://photon.komoot.io/api/?limit=12${bias}&q=${encodeURIComponent(query)}`);
     if (!res.ok) return [];
     const data = await res.json();
+    const wanted = normStreetName(query.split(',')[0]);
     const pts = [];
     for (const f of data.features || []) {
       const [lon, lat] = f.geometry?.coordinates || [];
-      if (lat >= 54.4 && lat <= 58.0 && lon >= 7.5 && lon <= 15.5) {
-        const p = [lat, lon];
-        pts.push([p, p]);
-      }
+      if (!(lat >= 54.4 && lat <= 58.0 && lon >= 7.5 && lon <= 15.5)) continue;
+      const pProps = f.properties || {};
+      const candName = normStreetName(pProps.name || pProps.street || '');
+      if (wanted && candName && !candName.includes(wanted) && !wanted.includes(candName)) continue;
+      const p = [lat, lon];
+      pts.push([p, p]);
     }
     return pts;
   } catch {
@@ -223,12 +227,15 @@ async function fetchPhotonRoadPoints(query) {
   }
 }
 
-async function fetchNominatimRoadSegments(query) {
-  const cacheKey = query.toLowerCase().trim();
+async function fetchNominatimRoadSegments(query, nearPt = null) {
+  const vb = nearPt
+    ? `&bounded=1&viewbox=${(nearPt.lon - 0.15).toFixed(4)},${(nearPt.lat + 0.1).toFixed(4)},${(nearPt.lon + 0.15).toFixed(4)},${(nearPt.lat - 0.1).toFixed(4)}`
+    : '';
+  const cacheKey = `${query.toLowerCase().trim()}${vb}`;
   if (roadSegCache.has(cacheKey)) return roadSegCache.get(cacheKey);
   try {
     const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&polygon_geojson=1&limit=40&q=${encodeURIComponent(query)}`,
+      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&polygon_geojson=1&limit=40${vb}&q=${encodeURIComponent(query)}`,
       { headers: { accept: 'application/json' } }
     );
     if (res.ok) {
@@ -265,7 +272,7 @@ async function fetchNominatimRoadSegments(query) {
       }
     }
   } catch {}
-  const photonSegs = await fetchPhotonRoadPoints(query);
+  const photonSegs = await fetchPhotonRoadPoints(query, nearPt);
   if (photonSegs.length) roadSegCache.set(cacheKey, photonSegs);
   return photonSegs;
 }
@@ -422,9 +429,9 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '', anchorPt = nu
   const nearRefA = (segs) => segs.filter(([p1]) => distMeters({ lat: p1[0], lon: p1[1] }, refA) < 12000);
   segsB = nearRefA(segsB);
 
-  // If roadB crosses a postal code border (e.g. 9490 Pandrup -> 9492 Blokhus), search without cityHint near roadA
+  // If roadB crosses a postal code border (e.g. 9490 Pandrup -> 9492 Blokhus), search inside bounded viewbox around roadA
   if (!segsB.length && cityHint) {
-    segsB = nearRefA(await fetchNominatimRoadSegments(`${roadB}, Danmark`));
+    segsB = nearRefA(await fetchNominatimRoadSegments(roadB, refA));
   }
   let usedPlaceFallback = false;
   if (!segsB.length) {
@@ -433,7 +440,7 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '', anchorPt = nu
       const qPlace = cityHint ? `${strippedB}, ${cityHint}` : `${strippedB}, Danmark`;
       segsB = nearRefA(await fetchNominatimRoadSegments(qPlace));
       if (!segsB.length && cityHint) {
-        segsB = nearRefA(await fetchNominatimRoadSegments(`${strippedB}, Danmark`));
+        segsB = nearRefA(await fetchNominatimRoadSegments(strippedB, refA));
       }
       if (segsB.length) usedPlaceFallback = true;
     }
