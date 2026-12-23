@@ -39,6 +39,7 @@ const layerCenter = L.layerGroup().addTo(map);
 const layerDraw = L.layerGroup().addTo(map);
 const layerStops = L.layerGroup().addTo(map);
 const layerRoutes = L.layerGroup().addTo(map);
+const layerRouteHighlight = L.layerGroup().addTo(map);
 
 let centerMarker = null;
 
@@ -1656,6 +1657,7 @@ $('btn-check').addEventListener('click', async () => {
 function renderResults(data) {
   layerStops.clearLayers();
   layerRoutes.clearLayers();
+  layerRouteHighlight.clearLayers();
 
   data.stops.forEach((s) => {
     L.circleMarker([s.lat, s.lon], {
@@ -1673,6 +1675,56 @@ function renderResults(data) {
   const labels = { direct: 'Direkte berørt', indirect: 'Indirekte / nærhed', unaffected: 'Ikke berørt' };
 
   const routeLayers = [];
+  let selectedRoute = null;
+
+  function applyRouteHighlight(targetRoute, fitMap = true) {
+    layerRouteHighlight.clearLayers();
+    if (selectedRoute === targetRoute) {
+      selectedRoute = null;
+    } else {
+      selectedRoute = targetRoute;
+    }
+
+    routeLayers.forEach((entry) => {
+      const isSel = selectedRoute === entry.route;
+      if (entry.item) entry.item.classList.toggle('selected', isSel);
+      if (!selectedRoute) {
+        entry.poly.setStyle({
+          weight: entry.route.impact === 'direct' ? 5 : 3,
+          opacity: entry.route.impact === 'unaffected' ? 0.45 : 0.85,
+        });
+      } else if (isSel) {
+        entry.poly.setStyle({ weight: 7, opacity: 1 });
+        L.polyline(entry.route.localPoly, {
+          color: '#111827',
+          weight: 13,
+          opacity: 0.55,
+          interactive: false,
+        }).addTo(layerRouteHighlight);
+        L.polyline(entry.route.localPoly, {
+          color: '#ffffff',
+          weight: 10,
+          opacity: 0.95,
+          interactive: false,
+        }).addTo(layerRouteHighlight);
+        const topPoly = L.polyline(entry.route.localPoly, {
+          color: colors[entry.route.impact],
+          weight: 6.5,
+          opacity: 1,
+        })
+          .addTo(layerRouteHighlight)
+          .bindPopup(
+            `<b>${entry.route.lineName}</b> → ${entry.route.dirTxt}<br/>Status: ${labels[entry.route.impact]} (${entry.route.minDistClosure} m)`
+          );
+        topPoly.on('click', () => applyRouteHighlight(entry.route, false));
+        if (fitMap) map.fitBounds(topPoly.getBounds(), { padding: [45, 45] });
+        topPoly.openPopup();
+      } else {
+        entry.poly.setStyle({ weight: 2.5, opacity: 0.18 });
+      }
+    });
+  }
+
   // Draw unaffected first so direct routes appear on top
   [...data.routes].reverse().forEach((r) => {
     if (r.localPoly?.length > 1) {
@@ -1683,7 +1735,8 @@ function renderResults(data) {
       })
         .addTo(layerRoutes)
         .bindPopup(`<b>${r.lineName}</b> → ${r.dirTxt}<br/>Status: ${labels[r.impact]} (${r.minDistClosure} m)`);
-      routeLayers.push({ route: r, poly });
+      poly.on('click', () => applyRouteHighlight(r, false));
+      routeLayers.push({ route: r, poly, item: null });
     }
   });
 
@@ -1718,12 +1771,10 @@ function renderResults(data) {
       <div class="route-stops">${r.contextStops.join(' → ')}</div>
       ${depsHtml ? `<div class="route-deps">${depsHtml}</div>` : ''}
     `;
+    const match = routeLayers.find((x) => x.route === r);
+    if (match) match.item = item;
     item.addEventListener('click', () => {
-      const match = routeLayers.find((x) => x.route === r);
-      if (match) {
-        map.fitBounds(match.poly.getBounds(), { padding: [40, 40] });
-        match.poly.openPopup();
-      }
+      if (match) applyRouteHighlight(r, true);
     });
     list.appendChild(item);
   });

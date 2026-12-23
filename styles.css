@@ -576,6 +576,11 @@ textarea {
 .route-item:hover {
   background: #f8fafc;
 }
+.route-item.selected {
+  background: #eff6ff;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(29, 78, 216, 0.22);
+}
 .route-item.direct { border-left-color: var(--red); }
 .route-item.indirect { border-left-color: var(--yellow); }
 .route-item.unaffected { border-left-color: var(--green); }
