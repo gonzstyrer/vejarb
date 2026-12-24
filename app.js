@@ -1849,6 +1849,46 @@ $('btn-copy-report').addEventListener('click', async () => {
   setStatus('Rapport kopieret til udklipsholder.');
 });
 
+// Theme toggle (follows system by default; stores explicit override only when differing from OS)
+const COLOR_SCHEME_STORAGE = 'vejarb_color_scheme';
+const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+const darkMedia = window.matchMedia('(prefers-color-scheme: dark)');
+
+function applyStoredColorScheme() {
+  if (!colorSchemeMeta) return;
+  try {
+    colorSchemeMeta.content = localStorage.getItem(COLOR_SCHEME_STORAGE) || 'light dark';
+  } catch {
+    colorSchemeMeta.content = 'light dark';
+  }
+}
+
+$('btn-theme-toggle')?.addEventListener('click', () => {
+  if (!colorSchemeMeta) return;
+  const sysScheme = darkMedia.matches ? 'dark' : 'light';
+  let stored = null;
+  try {
+    stored = localStorage.getItem(COLOR_SCHEME_STORAGE);
+  } catch {}
+  const rendered = stored === 'dark' || stored === 'light' ? stored : sysScheme;
+  const target = rendered === 'dark' ? 'light' : 'dark';
+  try {
+    if (target === sysScheme) {
+      localStorage.removeItem(COLOR_SCHEME_STORAGE);
+      colorSchemeMeta.content = 'light dark';
+    } else {
+      localStorage.setItem(COLOR_SCHEME_STORAGE, target);
+      colorSchemeMeta.content = target;
+    }
+  } catch {
+    colorSchemeMeta.content = target;
+  }
+});
+
+window.addEventListener('storage', (e) => {
+  if (e.key === COLOR_SCHEME_STORAGE) applyStoredColorScheme();
+});
+
 // Settings modal
 $('btn-settings').addEventListener('click', () => {
   $('gemini-key-input').value = localStorage.getItem(GEMINI_KEY_STORAGE) || '';

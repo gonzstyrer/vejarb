@@ -3,7 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var m = document.querySelector('meta[name="color-scheme"]');
+        if (m) m.content = localStorage.getItem('vejarb_color_scheme') || 'light dark';
+      } catch (e) {}
+    </script>
     <title>Vejarbejde &amp; Busruter — Tjek skilteplan mod Rejseplanen</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -14,7 +27,7 @@
       href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=20261223c" />
+    <link rel="stylesheet" href="styles.css?v=20261224a" />
   </head>
   <body>
     <header class="topbar">
@@ -35,6 +48,15 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button
+            id="btn-theme-toggle"
+            class="btn btn-theme"
+            type="button"
+            aria-label="Skift mellem lyst og mørkt tema"
+          >
+            <span class="theme-opt theme-opt-to-dark">🌙 Mørk</span>
+            <span class="theme-opt theme-opt-to-light">☀️ Lys</span>
+          </button>
           <button id="btn-settings" class="btn btn-ghost" type="button">⚙️ Indstillinger</button>
         </div>
       </div>
@@ -246,6 +268,6 @@
     </dialog>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-    <script type="module" src="app.js?v=20261223k"></script>
+    <script type="module" src="app.js?v=20261224a"></script>
   </body>
 </html>
