@@ -326,7 +326,8 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detour
   };
 
   const closurePoly = closedSegment.length ? closedSegment : [[lat, lon]];
-  const closureLen = closedSegment.length >= 2 ? polyLenM(closedSegment) : 0;
+  const hasClosureLine = closedSegment.length >= 2;
+  const closureLen = hasClosureLine ? polyLenM(closedSegment) : 0;
   const trimInset = closureLen >= 35 ? 10 : closureLen >= 30 ? 6 : 0;
   const coreClosurePoly =
     trimInset > 0 ? trimEnd(trimEnd(closurePoly, trimInset, false), trimInset, true) : closurePoly;
@@ -354,7 +355,7 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detour
       if (d < minDistDetour) minDistDetour = d;
     }
 
-    const isDirect = trimInset > 0 ? minDistCore <= 18 : minDistClosure <= 45;
+    const isDirect = hasClosureLine ? minDistCore <= 18 : minDistClosure <= 25;
     let impact = 'unaffected';
     if (isDirect) {
       impact = 'direct';

@@ -2063,7 +2063,8 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
     ? await callHafasDirect(entries.map((r, i) => ({ meth: 'JourneyDetails', req: { jid: r.sampleJid, getPolyline: true }, id: String(i) })))
     : { svcResL: [] };
 
-  const closureLen = closedSegment.length >= 2 ? polyLengthM(closedSegment, lat) : 0;
+  const hasClosureLine = closedSegment.length >= 2;
+  const closureLen = hasClosureLine ? polyLengthM(closedSegment, lat) : 0;
   const trimInset = closureLen >= 35 ? 10 : closureLen >= 30 ? 6 : 0;
   const coreClosure =
     trimInset > 0
@@ -2083,7 +2084,7 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
       const minDistClosure = minDistToTarget(polyForCheck, closedSegment, lat);
       const minDistCore = trimInset > 0 ? minDistToTarget(polyForCheck, coreClosure, lat) : minDistClosure;
       const minDistDetour = detourSegments.length ? minDistToTarget(polyForCheck, detourSegments[0], lat) : null;
-      const isDirect = trimInset > 0 ? minDistCore <= 18 : minDistClosure <= 45;
+      const isDirect = hasClosureLine ? minDistCore <= 18 : minDistClosure <= 25;
       const impact = isDirect ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
       const stopNames = (res.res?.journey?.stopL || []).map((s) => locs[s.locX]?.name).filter(Boolean);
       const depObj = {};
