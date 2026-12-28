@@ -2190,12 +2190,8 @@ function renderResults(data) {
           if (!matchingRoutes.length) return;
           const targetRoute = matchingRoutes[0];
           const layerMatch = routeLayers.find((x) => x.route === targetRoute);
-          const itemEl = routeItems.get(targetRoute);
           if (layerMatch) {
-            applyRouteHighlight(targetRoute, true);
-          }
-          if (itemEl) {
-            itemEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            applyRouteHighlight(targetRoute, false);
           }
         });
         quickChips.push({ chip, impact: key, lineName });
