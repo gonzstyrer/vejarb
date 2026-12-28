@@ -25,6 +25,7 @@ const state = {
   cropMime: null,
   extractedText: '',
   fileName: '',
+  currentAddress: '',
   pdfCoords: null,
   aiInfo: null,
 };
@@ -47,7 +48,8 @@ let centerMarker = null;
 function setCenter(lat, lon, pan = true) {
   state.lat = Number(lat);
   state.lon = Number(lon);
-  $('coords-input').value = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
+  const coordsEl = $('coords-input');
+  if (coordsEl) coordsEl.value = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
   layerCenter.clearLayers();
   centerMarker = L.marker([state.lat, state.lon], { draggable: true })
     .addTo(layerCenter)
@@ -56,7 +58,7 @@ function setCenter(lat, lon, pan = true) {
     const pos = centerMarker.getLatLng();
     state.lat = Number(pos.lat.toFixed(6));
     state.lon = Number(pos.lng.toFixed(6));
-    $('coords-input').value = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
+    if (coordsEl) coordsEl.value = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
   });
   if (pan) map.setView([state.lat, state.lon], Math.max(map.getZoom(), 15));
 }
@@ -146,8 +148,8 @@ $('btn-clear-draw').addEventListener('click', () => {
   redrawUserLines();
 });
 
-// Parse manual coordinate input
-$('coords-input').addEventListener('change', () => {
+// Parse manual coordinate input (if present)
+$('coords-input')?.addEventListener('change', () => {
   const m = $('coords-input').value.match(/(-?\d+[.,]\d+)\s*[,;\s]\s*(-?\d+[.,]\d+)/);
   if (m) {
     const lat = parseFloat(m[1].replace(',', '.'));
@@ -755,7 +757,7 @@ async function locateFromAiInfo(info) {
     const o45Points = results.filter(Boolean);
     if (o45Points.length === 1) {
       const p0 = o45Points[0];
-      $('address-input').value = p0.label;
+      state.currentAddress = p0.label;
       if (p0.isIntersection && !p0.isClosedIntersection) {
         const insetPts = await buildInsetClosureFromSingleIntersection(p0, street, cityPart);
         if (insetPts) {
@@ -785,7 +787,7 @@ async function locateFromAiInfo(info) {
         snappedPts = trimPolyEnd(snappedPts, 12, true, refLat);
       }
       const midPt = snappedPts[Math.floor(snappedPts.length / 2)];
-      $('address-input').value = orderedPts[0].label;
+      state.currentAddress = orderedPts[0].label;
       setCenter(midPt[0], midPt[1], false);
       state.closurePts = snappedPts;
       redrawUserLines();
@@ -808,12 +810,12 @@ async function locateFromAiInfo(info) {
     .filter(Boolean);
   const uniqueQueries = [...new Set(queries)];
 
-  if (uniqueQueries.length) $('address-input').value = uniqueQueries[0];
+  if (uniqueQueries.length) state.currentAddress = uniqueQueries[0];
 
   for (const q of uniqueQueries) {
     const hit = await geocodeSingleQuery(q, '');
     if (hit) {
-      $('address-input').value = hit.label;
+      state.currentAddress = hit.label;
       setCenter(hit.lat, hit.lon, true);
       return `${hit.via} (${hit.label})`;
     }
@@ -828,61 +830,6 @@ async function locateFromAiInfo(info) {
 
   return '';
 }
-
-// Address search (OpenStreetMap Nominatim + Photon)
-async function searchAddress(query) {
-  const q = query.trim();
-  if (!q) return;
-  const box = $('address-suggestions');
-  box.innerHTML = '';
-  let items = [];
-  try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&limit=6&q=${encodeURIComponent(q)}`,
-      { headers: { accept: 'application/json' } }
-    );
-    if (res.ok) {
-      const raw = await res.json();
-      items = raw.map((it) => ({
-        label: it.display_name,
-        lat: Number(it.lat),
-        lon: Number(it.lon),
-      }));
-    }
-  } catch {}
-  if (!items.length) {
-    const photonHit = await geocodeAddressPhoton(q);
-    if (photonHit) items = [photonHit];
-  }
-  if (!items.length) {
-    box.classList.add('hidden');
-    return;
-  }
-  setCenter(items[0].lat, items[0].lon, true);
-  items.forEach((it) => {
-    const div = document.createElement('div');
-    div.className = 'suggestion-item';
-    div.textContent = it.label;
-    div.addEventListener('click', () => {
-      $('address-input').value = it.label;
-      box.classList.add('hidden');
-      setCenter(it.lat, it.lon, true);
-    });
-    box.appendChild(div);
-  });
-  box.classList.remove('hidden');
-}
-
-$('btn-search-addr').addEventListener('click', () => searchAddress($('address-input').value));
-$('address-input').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') {
-    e.preventDefault();
-    searchAddress($('address-input').value);
-  }
-});
-document.addEventListener('click', (e) => {
-  if (!e.target.closest('.form-row')) $('address-suggestions').classList.add('hidden');
-});
 
 // Status helper
 function setStatus(msg, isError = false) {
@@ -1078,11 +1025,11 @@ async function runAiAnalysis(localKey) {
     setStatus(
       locatedVia
         ? `Skilteplan aflæst — punkt sat via ${locatedVia}. Ret evt. punktet eller tegn strækning og klik "Tjek busruter".`
-        : 'Skilteplan aflæst, men adressen kunne ikke findes på kortet. Søg adresse i trin 2 eller træk punktet manuelt.'
+        : 'Skilteplan aflæst, men adressen kunne ikke findes på kortet. Tegn den spærrede strækning direkte på kortet.'
     );
   } catch (err) {
     const overloadHint = /503|timeout/i.test(err.message)
-      ? ' — Google Gemini er midlertidigt overbelastet. Prøv igen om lidt, eller brug M365 Copilot / adressesøgning.'
+      ? ' — Google Gemini er midlertidigt overbelastet. Prøv igen om lidt, eller brug M365 Copilot / tegn direkte på kortet.'
       : '';
     aiBox.textContent = `AI-analyse fejlede: ${err.message}${overloadHint}`;
   } finally {
@@ -1143,7 +1090,7 @@ function renderAiBox(info, labelPrefix, locatedVia = '') {
     ${info.detourDescription ? `<b>Omkørsel:</b> ${info.detourDescription}<br/>` : ''}
     ${info.blindVejInfo ? `<b>Blind vej:</b> ${info.blindVejInfo}<br/>` : ''}
     ${signsText ? `<b>Fundne skilte:</b> ${signsText}<br/>` : ''}
-    <b>Kortpunkt:</b> ${locatedVia ? `📍 ${locatedVia}` : '⚠️ Ikke fundet automatisk — søg adresse i trin 2'}
+    <b>Kortpunkt:</b> ${locatedVia ? `📍 ${locatedVia}` : '⚠️ Ikke fundet automatisk — tegn strækningen på kortet'}
   `;
   aiBox.classList.remove('hidden');
   $('ai-learn-box').classList.remove('hidden');
@@ -1152,7 +1099,7 @@ function renderAiBox(info, labelPrefix, locatedVia = '') {
 
 $('btn-save-lesson').addEventListener('click', () => {
   const note = $('ai-lesson-note').value.trim();
-  const correctAddress = $('address-input').value.trim();
+  const correctAddress = ($('address-input')?.value || state.currentAddress || '').trim();
   const list = loadAiLessons();
   list.unshift({
     date: new Date().toISOString().slice(0, 10),
@@ -1248,7 +1195,7 @@ async function applyCopilotText(raw) {
   setStatus(
     locatedVia
       ? `Copilot-svar indlæst — punkt sat via ${locatedVia}. Tegn evt. den spærrede strækning på kortet og klik "Tjek busruter".`
-      : 'Copilot-svar indlæst, men adressen kunne ikke findes på kortet. Søg adresse i trin 2.'
+      : 'Copilot-svar indlæst, men adressen kunne ikke findes på kortet. Tegn strækningen direkte på kortet.'
   );
 }
 
@@ -1779,7 +1726,7 @@ $('btn-check').addEventListener('click', async () => {
     const payload = {
       lat: state.lat,
       lon: state.lon,
-      radius: Number($('radius-select').value),
+      radius: Number($('radius-select')?.value) || 2500,
       closedSegment: state.closurePts,
       detourSegments: state.detourPts.length ? [state.detourPts] : [],
     };

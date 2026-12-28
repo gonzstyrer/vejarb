@@ -112,7 +112,7 @@
               </button>
             </div>
             <div class="ai-learn-meta">
-              <span class="muted">Ret evt. adresse eller træk punktet på kortet først, og gem så AI lærer.</span>
+              <span class="muted">Træk evt. punktet eller spærringen på kortet først, og gem så AI lærer.</span>
               <button id="btn-clear-lessons" class="btn-link hidden" type="button">Nulstil lærte</button>
             </div>
           </div>
@@ -154,35 +154,11 @@
           </details>
         </div>
 
-        <!-- Step 2: Location & drawing -->
+        <!-- Step 2: Drawing & check -->
         <div class="card">
           <div class="card-header">
             <span class="step-badge">2</span>
-            <h2>Lokation &amp; spærret strækning</h2>
-          </div>
-
-          <div class="form-row">
-            <label for="address-input">Søg adresse eller vej (DK)</label>
-            <div class="input-group">
-              <input id="address-input" type="text" placeholder="Fx Tingvej 4, 9500 Hobro" autocomplete="off" />
-              <button id="btn-search-addr" class="btn btn-secondary" type="button">Find</button>
-            </div>
-            <div id="address-suggestions" class="suggestions hidden"></div>
-          </div>
-
-          <div class="form-row two-col">
-            <div>
-              <label for="coords-input">Koordinater (lat, lon)</label>
-              <input id="coords-input" type="text" placeholder="56.691532, 9.920588" />
-            </div>
-            <div>
-              <label for="radius-select">Søgeradius</label>
-              <select id="radius-select">
-                <option value="1500">1,5 km</option>
-                <option value="2500" selected>2,5 km</option>
-                <option value="4000">4,0 km</option>
-              </select>
-            </div>
+            <h2>Spærret strækning &amp; rutetjek</h2>
           </div>
 
           <div class="draw-toolbar">
@@ -195,7 +171,7 @@
             <button id="btn-clear-draw" class="btn btn-small btn-ghost" type="button">Nulstil linjer</button>
           </div>
           <p id="draw-hint" class="hint muted">
-            Tip: Klik på kortet for at afsætte punkter langs den spærrede vejstrækning (dobbeltklik for at afslutte). Uden tegnet linje tjekkes der omkring punktet.
+            Tip: Træk i de røde prikker på kortet for at justere spærringen, eller tegn manuelt (dobbeltklik for at afslutte).
           </p>
 
           <button id="btn-check" class="btn btn-primary btn-full" type="button">
@@ -268,6 +244,6 @@
     </dialog>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-    <script type="module" src="app.js?v=20261228d"></script>
+    <script type="module" src="app.js?v=20261228e"></script>
   </body>
 </html>
