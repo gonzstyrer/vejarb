@@ -1826,11 +1826,21 @@ function renderResults(data) {
         })
           .addTo(layerRouteHighlight)
           .bindPopup(
-            `<b>${entry.route.lineName}</b> → ${entry.route.dirTxt}<br/>Status: ${labels[entry.route.impact]} (${entry.route.minDistClosure} m)`
+            `<b>${entry.route.lineName}</b> → ${entry.route.dirTxt}<br/>Status: ${labels[entry.route.impact]} (${entry.route.minDistClosure} m)`,
+            { autoPan: false }
           );
         topPoly.on('click', () => applyRouteHighlight(entry.route, false));
-        if (fitMap) map.fitBounds(topPoly.getBounds(), { padding: [45, 45] });
-        topPoly.openPopup();
+        const viewCenter = map.getCenter();
+        let popupLatLng = entry.route.localPoly[0];
+        let bestD = Infinity;
+        for (const p of entry.route.localPoly) {
+          const d = distMeters({ lat: p[0], lon: p[1] }, { lat: viewCenter.lat, lon: viewCenter.lng });
+          if (d < bestD) {
+            bestD = d;
+            popupLatLng = p;
+          }
+        }
+        topPoly.openPopup(popupLatLng);
       } else {
         entry.poly.setStyle({ weight: 2.5, opacity: 0.18 });
       }
