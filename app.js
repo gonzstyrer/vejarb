@@ -981,11 +981,16 @@ $('btn-run-ai').addEventListener('click', async () => {
     return;
   }
   const btn = $('btn-run-ai');
+  const origLabel = btn.textContent;
   btn.disabled = true;
+  btn.classList.add('is-loading');
+  btn.textContent = 'Analyserer med Gemini...';
   try {
     await runAiAnalysis(localKey);
   } finally {
     btn.disabled = false;
+    btn.classList.remove('is-loading');
+    btn.textContent = origLabel;
   }
 });
 
@@ -993,6 +998,7 @@ async function runAiAnalysis(localKey) {
   const aiBox = $('ai-box');
   aiBox.textContent = '🤖 Analyserer skilteplan med Gemini...';
   aiBox.classList.remove('hidden');
+  aiBox.classList.add('is-loading');
   const extraInfo = $('extra-info-input')?.value.trim() || '';
   const combinedText = [state.extractedText, extraInfo ? `Ekstra info: ${extraInfo}` : ''].filter(Boolean).join('\n');
   try {
@@ -1041,6 +1047,8 @@ async function runAiAnalysis(localKey) {
       ? ' — Google Gemini er midlertidigt overbelastet. Prøv igen om lidt, eller brug M365 Copilot / adressesøgning.'
       : '';
     aiBox.textContent = `AI-analyse fejlede: ${err.message}${overloadHint}`;
+  } finally {
+    aiBox.classList.remove('is-loading');
   }
 }
 
@@ -1714,8 +1722,13 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
 $('btn-check').addEventListener('click', async () => {
   setDrawMode(null);
   const btn = $('btn-check');
+  const statusEl = $('status-msg');
+  const origLabel = btn.textContent;
   btn.disabled = true;
+  btn.classList.add('is-loading');
+  btn.textContent = 'Tjekker busruter mod Rejseplanen...';
   setStatus('Henter stoppesteder, skoledags-afgange og rutegeometri fra Rejseplanen...');
+  statusEl.classList.add('is-loading');
 
   try {
     const payload = {
@@ -1746,6 +1759,9 @@ $('btn-check').addEventListener('click', async () => {
     setStatus(`Fejl: ${err.message}`, true);
   } finally {
     btn.disabled = false;
+    btn.classList.remove('is-loading');
+    btn.textContent = origLabel;
+    statusEl.classList.remove('is-loading');
   }
 });
 
