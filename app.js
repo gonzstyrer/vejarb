@@ -595,14 +595,28 @@ async function snapClosureLineToRoad(o45Points, maxDirectDist = 3000) {
     }
   };
 
-  const fwd = await fetchRoute(o45Points);
-  const rev = await fetchRoute([...o45Points].reverse());
-  let best = fwd;
-  if (rev && (!best || rev.dist < best.dist)) {
-    best = { dist: rev.dist, pts: [...rev.pts].reverse() };
+  const tryBidirectional = async (pts) => {
+    const fwd = await fetchRoute(pts);
+    const rev = await fetchRoute([...pts].reverse());
+    let best = fwd;
+    if (rev && (!best || rev.dist < best.dist)) {
+      best = { dist: rev.dist, pts: [...rev.pts].reverse() };
+    }
+    return best;
+  };
+
+  const maxAllowed = Math.max(directDist * 1.8, directDist + 120);
+  const bestAll = await tryBidirectional(o45Points);
+  if (bestAll && bestAll.dist <= maxAllowed && bestAll.pts.length >= 2) {
+    return bestAll.pts;
   }
-  if (best && best.dist <= Math.max(directDist * 1.8, directDist + 120) && best.pts.length >= 2) {
-    return best.pts;
+  // If 3+ O45 points include an off-axis side-street branch causing a large detour,
+  // follow the main road between the two outer endpoints instead of raw straight lines across buildings.
+  if (o45Points.length >= 3) {
+    const bestEnds = await tryBidirectional([pStart, pEnd]);
+    if (bestEnds && bestEnds.dist <= maxAllowed && bestEnds.pts.length >= 2) {
+      return bestEnds.pts;
+    }
   }
   return fallback;
 }
@@ -1140,8 +1154,10 @@ async function locateFromAiInfo(info) {
     return Boolean(normLoc && closedInters.some((ci) => normLoc.includes(ci) || ci.includes(normLoc)));
   };
 
-  const hasSpecificLoc = closureLocs.some(isSpecificClosureLoc);
-  if (!hasSpecificLoc && info?.relativeLocation?.from && info?.relativeLocation?.to) {
+  const specificClosureLocs = closureLocs.filter(isSpecificClosureLoc);
+  const effectiveClosureLocs = specificClosureLocs.length >= 2 ? specificClosureLocs : closureLocs;
+
+  if (!specificClosureLocs.length && info?.relativeLocation?.from && info?.relativeLocation?.to) {
     const relHit = await locateViaRelativeHint(info.relativeLocation, street, searchCity);
     if (relHit) {
       state.currentAddress = rawAddr || `${street}${searchCity ? `, ${searchCity}` : ''}`;
@@ -1155,7 +1171,7 @@ async function locateFromAiInfo(info) {
     }
   }
 
-  if (closureLocs.length) {
+  if (effectiveClosureLocs.length) {
     const geocodeClosureList = async (locs, initialAnchor = null) => {
       const results = new Array(locs.length).fill(null);
       let anchorPt = initialAnchor;
@@ -1184,7 +1200,7 @@ async function locateFromAiInfo(info) {
       return results.filter(Boolean);
     };
 
-    let o45Points = await geocodeClosureList(closureLocs, localityAnchor);
+    let o45Points = await geocodeClosureList(effectiveClosureLocs, localityAnchor);
     let correctedStreetNote = '';
 
     // Verify points lie between betweenCrossStreets (catches street name change across a major intersection, e.g. Lundevej <-> Fasanvej across Barfredsvej)
@@ -1193,7 +1209,7 @@ async function locateFromAiInfo(info) {
       if (fix?.newStreet) {
         const escapedOld = street.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const reOld = new RegExp(escapedOld, 'gi');
-        const fixedLocs = closureLocs.map((loc) => {
+        const fixedLocs = effectiveClosureLocs.map((loc) => {
           const replaced = loc.replace(reOld, fix.newStreet);
           // Avoid degenerate "Fasanvej & Fasanvej" when original was "Fasanvej & Lundevej"
           if (isIntersectionQuery(replaced)) {
