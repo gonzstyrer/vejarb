@@ -411,7 +411,8 @@ async function analyzePlanWithGemini({ imageBase64, mimeType, cropBase64, cropMi
 Udtræk følgende som ren JSON (uden markdown-kodeblok):
 {
   "title": "kort projektnavn",
-  "address": "adresse eller vej + by",
+  "locality": "landsby/bydel hvis forskellig fra postby (fx Lendum), ellers tom streng",
+  "address": "adresse eller vej + evt. landsby + postnr + by",
   "lat": <tal eller null hvis ikke synlig>,
   "lon": <tal eller null hvis ikke synlig>,
   "closureLocations": ["præcis adresse eller kryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],

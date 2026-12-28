@@ -158,18 +158,29 @@ $('coords-input')?.addEventListener('change', () => {
   }
 });
 
-async function geocodeAddressPhoton(query) {
+async function geocodeAddressPhoton(query, anchorPt = null) {
   const q = (query || '').trim();
   if (!q) return null;
+  const mainPart = q.split(',')[0].trim();
+  const wantedStreet = normStreetName(mainPart.replace(/\s+\d+[a-z]?$/i, ''));
+  const placeOnlyTypes = /^(city|town|village|hamlet|county|district|state|country|locality)$/i;
   try {
+    const bias = anchorPt ? `&lat=${anchorPt.lat.toFixed(4)}&lon=${anchorPt.lon.toFixed(4)}` : '';
     const res = await fetch(
-      `https://photon.komoot.io/api/?limit=3&q=${encodeURIComponent(q)}`
+      `https://photon.komoot.io/api/?limit=6${bias}&q=${encodeURIComponent(q)}`
     );
     if (!res.ok) return null;
     const data = await res.json();
     const feat = (data.features || []).find((f) => {
       const [lon, lat] = f.geometry?.coordinates || [];
-      return lat >= 54.4 && lat <= 58.0 && lon >= 7.5 && lon <= 15.5;
+      if (!(lat >= 54.4 && lat <= 58.0 && lon >= 7.5 && lon <= 15.5)) return false;
+      const p = f.properties || {};
+      if (wantedStreet) {
+        if (placeOnlyTypes.test(p.type || '') && !p.street) return false;
+        const candName = normStreetName(p.street || p.name || '');
+        if (!candName || (!candName.includes(wantedStreet) && !wantedStreet.includes(candName))) return false;
+      }
+      return true;
     });
     if (feat) {
       const [lon, lat] = feat.geometry.coordinates;
@@ -186,32 +197,38 @@ async function geocodeAddressPhoton(query) {
 async function geocodeAddressNominatim(query, anchorPt = null) {
   const q = (query || '').trim();
   if (!q) return null;
-  try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&addressdetails=1&limit=5&q=${encodeURIComponent(q)}`,
-      { headers: { accept: 'application/json' } }
-    );
-    if (!res.ok) return null;
-    const items = (await res.json()).filter(
-      (it) => Number.isFinite(Number(it.lat)) && Number.isFinite(Number(it.lon))
-    );
-    if (!items.length) return null;
+  const fetchItems = async (searchQ, near = null) => {
+    try {
+      const vb = near
+        ? `&bounded=1&viewbox=${(near.lon - 0.08).toFixed(4)},${(near.lat + 0.05).toFixed(4)},${(near.lon + 0.08).toFixed(4)},${(near.lat - 0.05).toFixed(4)}`
+        : '';
+      const res = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&addressdetails=1&limit=5${vb}&q=${encodeURIComponent(searchQ)}`,
+        { headers: { accept: 'application/json' } }
+      );
+      if (!res.ok) return [];
+      return (await res.json()).filter(
+        (it) => Number.isFinite(Number(it.lat)) && Number.isFinite(Number(it.lon))
+      );
+    } catch {
+      return [];
+    }
+  };
 
-    const mainPart = q.split(',')[0].trim();
-    const hnMatch = mainPart.match(/\s(\d+[a-z]?)$/i);
-    let chosen = items[0];
-    if (hnMatch) {
-      const wantedHn = hnMatch[1].toLowerCase();
-      const exactHn = items.find((it) => String(it.address?.house_number || '').toLowerCase() === wantedHn);
-      if (exactHn) {
-        chosen = exactHn;
-      } else if (anchorPt) {
-        chosen = [...items].sort(
-          (a, b) =>
-            distMeters({ lat: Number(a.lat), lon: Number(a.lon) }, anchorPt) -
-            distMeters({ lat: Number(b.lat), lon: Number(b.lon) }, anchorPt)
-        )[0];
-      }
+  let items = await fetchItems(q, null);
+  const mainPart = q.split(',')[0].trim();
+  if (!items.length && anchorPt && mainPart) {
+    items = await fetchItems(mainPart, anchorPt);
+  }
+  if (!items.length) return null;
+
+  const hnMatch = mainPart.match(/\s(\d+[a-z]?)$/i);
+  let chosen = items[0];
+  if (hnMatch) {
+    const wantedHn = hnMatch[1].toLowerCase();
+    const exactHn = items.find((it) => String(it.address?.house_number || '').toLowerCase() === wantedHn);
+    if (exactHn) {
+      chosen = exactHn;
     } else if (anchorPt) {
       chosen = [...items].sort(
         (a, b) =>
@@ -219,14 +236,19 @@ async function geocodeAddressNominatim(query, anchorPt = null) {
           distMeters({ lat: Number(b.lat), lon: Number(b.lon) }, anchorPt)
       )[0];
     }
+  } else if (anchorPt) {
+    chosen = [...items].sort(
+      (a, b) =>
+        distMeters({ lat: Number(a.lat), lon: Number(a.lon) }, anchorPt) -
+        distMeters({ lat: Number(b.lat), lon: Number(b.lon) }, anchorPt)
+    )[0];
+  }
 
-    return {
-      lat: Number(chosen.lat),
-      lon: Number(chosen.lon),
-      label: chosen.display_name || q,
-    };
-  } catch {}
-  return null;
+  return {
+    lat: Number(chosen.lat),
+    lon: Number(chosen.lon),
+    label: chosen.display_name || q,
+  };
 }
 
 const roadSegCache = new Map();
@@ -450,16 +472,20 @@ async function findIntersectionViaOSRM(roadA, roadB, segsA, segsB, anchorPt = nu
 async function geocodeIntersectionOSM(roadA, roadB, cityHint = '', anchorPt = null) {
   const qA = cityHint ? `${roadA}, ${cityHint}` : `${roadA}, Danmark`;
   const qB = cityHint ? `${roadB}, ${cityHint}` : `${roadB}, Danmark`;
-  const segsA = await fetchNominatimRoadSegments(qA);
+  let segsA = anchorPt ? await fetchNominatimRoadSegments(roadA, anchorPt) : [];
+  if (!segsA.length) segsA = await fetchNominatimRoadSegments(qA);
+  if (!segsA.length && anchorPt) segsA = await fetchNominatimRoadSegments(roadA, anchorPt);
   if (!segsA.length) return null;
-  let segsB = await fetchNominatimRoadSegments(qB);
-  const refA = { lat: segsA[0][0][0], lon: segsA[0][0][1] };
+  const refA = anchorPt || { lat: segsA[0][0][0], lon: segsA[0][0][1] };
   const nearRefA = (segs) => {
     const filtered = segs.filter(([p1]) => distMeters({ lat: p1[0], lon: p1[1] }, refA) < 12000);
     if (segs._nonHighway) filtered._nonHighway = true;
     return filtered;
   };
-  segsB = nearRefA(segsB);
+  segsA = nearRefA(segsA);
+  if (!segsA.length) return null;
+  let segsB = anchorPt ? nearRefA(await fetchNominatimRoadSegments(roadB, anchorPt)) : [];
+  if (!segsB.length) segsB = nearRefA(await fetchNominatimRoadSegments(qB));
 
   // If roadB crosses a postal code border (e.g. 9490 Pandrup -> 9492 Blokhus), search inside bounded viewbox around roadA
   if (!segsB.length && cityHint) {
@@ -684,15 +710,15 @@ async function geocodeSingleQuery(q, cityPart = '', anchorPt = null) {
       const interHit = await geocodeIntersectionOSM(roadA, roadB, tailCity, anchorPt);
       if (interHit) return { ...interHit, via: 'OSM kryds' };
       const roadFallback =
-        (await geocodeAddressNominatim(`${roadA}${tailCity ? `, ${tailCity}` : ''}`)) ||
-        (await geocodeAddressPhoton(`${roadA}${tailCity ? `, ${tailCity}` : ''}`));
+        (await geocodeAddressNominatim(`${roadA}${tailCity ? `, ${tailCity}` : ''}`, anchorPt)) ||
+        (await geocodeAddressPhoton(`${roadA}${tailCity ? `, ${tailCity}` : ''}`, anchorPt));
       if (roadFallback) return { ...roadFallback, via: 'OpenStreetMap' };
     }
   }
 
   const osmHit = await geocodeAddressNominatim(full, anchorPt);
   if (osmHit) return { ...osmHit, via: 'OpenStreetMap' };
-  const photonHit = await geocodeAddressPhoton(full);
+  const photonHit = await geocodeAddressPhoton(full, anchorPt);
   if (photonHit) return { ...photonHit, via: 'Photon' };
   return null;
 }
@@ -1031,6 +1057,57 @@ async function resolveStreetBetweenCrossStreets(street, crossStreets, cityPart, 
   return null;
 }
 
+function extractLocalityHint(info, cityPart) {
+  const cleanWord = (s) => String(s || '').replace(/\b\d{4}\b/g, '').trim();
+  const normCity = normStreetName(cleanWord(cityPart));
+  const isRoadOrGeneric = (s) =>
+    !s ||
+    s.length < 3 ||
+    /\d/.test(s) ||
+    /(?:vej|gade|all[eé]|stræde|stien|vænget|bakken|plads|torv|boulevard)$/i.test(s) ||
+    /^(?:skilteplan|afspærring|vejarbejde|omlægning|omkørsel|eksempel|regionalbus|bybus|bus|nt|spærring)$/i.test(s);
+
+  const explicit = cleanWord(info?.locality);
+  if (explicit && !isRoadOrGeneric(explicit) && normStreetName(explicit) !== normCity) return explicit;
+
+  const addrParts = String(info?.address || '')
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (addrParts.length >= 3) {
+    const mid = cleanWord(addrParts[addrParts.length - 2]);
+    if (mid && !isRoadOrGeneric(mid) && normStreetName(mid) !== normCity) return mid;
+  }
+
+  for (const src of [info?.title, state.fileName?.replace(/\.[^.]+$/, '')]) {
+    const m = String(src || '').trim().match(/^([A-ZÆØÅa-zæøå]{3,24})\s*[-–:|]/);
+    if (m && !isRoadOrGeneric(m[1]) && normStreetName(m[1]) !== normCity) return m[1].trim();
+  }
+  return '';
+}
+
+async function geocodeLocalityAnchor(locality) {
+  if (!locality) return null;
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&limit=5&q=${encodeURIComponent(`${locality}, Danmark`)}`,
+      { headers: { accept: 'application/json' } }
+    );
+    if (!res.ok) return null;
+    const items = await res.json();
+    const placeHit =
+      items.find(
+        (it) =>
+          it.class === 'place' &&
+          /^(village|hamlet|town|suburb|neighbourhood|quarter|city)$/i.test(it.type || '')
+      ) || items.find((it) => it.class === 'boundary' && it.type === 'administrative');
+    if (placeHit && Number.isFinite(Number(placeHit.lat)) && Number.isFinite(Number(placeHit.lon))) {
+      return { lat: Number(placeHit.lat), lon: Number(placeHit.lon), label: placeHit.display_name };
+    }
+  } catch {}
+  return null;
+}
+
 async function locateFromAiInfo(info) {
   state.closurePts = [];
   state.detourPts = [];
@@ -1045,6 +1122,9 @@ async function locateFromAiInfo(info) {
     rawTitle.match(/(?:,\s*|\b)(\d{4}\s+[^\d,;]+)$/) ||
     rawTitle.match(/,\s*([^\d,;]+)$/);
   const cityPart = cityMatch ? cityMatch[1].trim() : '';
+  const locality = extractLocalityHint(info, cityPart);
+  const localityAnchor = locality ? await geocodeLocalityAnchor(locality) : null;
+  const searchCity = locality || cityPart;
 
   const closureLocs = Array.isArray(info?.closureLocations)
     ? info.closureLocations.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 6)
@@ -1062,9 +1142,9 @@ async function locateFromAiInfo(info) {
 
   const hasSpecificLoc = closureLocs.some(isSpecificClosureLoc);
   if (!hasSpecificLoc && info?.relativeLocation?.from && info?.relativeLocation?.to) {
-    const relHit = await locateViaRelativeHint(info.relativeLocation, street, cityPart);
+    const relHit = await locateViaRelativeHint(info.relativeLocation, street, searchCity);
     if (relHit) {
-      state.currentAddress = rawAddr || `${street}${cityPart ? `, ${cityPart}` : ''}`;
+      state.currentAddress = rawAddr || `${street}${searchCity ? `, ${searchCity}` : ''}`;
       setCenter(relHit.midPt[0], relHit.midPt[1], false);
       state.closurePts = relHit.pts;
       redrawUserLines();
@@ -1081,7 +1161,7 @@ async function locateFromAiInfo(info) {
       let anchorPt = initialAnchor;
       for (let i = 0; i < locs.length; i++) {
         if (!isIntersectionQuery(locs[i])) {
-          const hit = await geocodeSingleQuery(locs[i], cityPart, anchorPt);
+          const hit = await geocodeSingleQuery(locs[i], searchCity, anchorPt);
           if (hit) {
             results[i] = hit;
             if (!anchorPt) anchorPt = hit;
@@ -1090,7 +1170,7 @@ async function locateFromAiInfo(info) {
       }
       for (let i = 0; i < locs.length; i++) {
         if (isIntersectionQuery(locs[i])) {
-          const hit = await geocodeSingleQuery(locs[i], cityPart, anchorPt);
+          const hit = await geocodeSingleQuery(locs[i], searchCity, anchorPt);
           if (hit) {
             results[i] = {
               ...hit,
@@ -1104,12 +1184,12 @@ async function locateFromAiInfo(info) {
       return results.filter(Boolean);
     };
 
-    let o45Points = await geocodeClosureList(closureLocs, null);
+    let o45Points = await geocodeClosureList(closureLocs, localityAnchor);
     let correctedStreetNote = '';
 
     // Verify points lie between betweenCrossStreets (catches street name change across a major intersection, e.g. Lundevej <-> Fasanvej across Barfredsvej)
     if (o45Points.length && street && Array.isArray(info?.betweenCrossStreets) && info.betweenCrossStreets.length >= 2) {
-      const fix = await resolveStreetBetweenCrossStreets(street, info.betweenCrossStreets, cityPart, o45Points);
+      const fix = await resolveStreetBetweenCrossStreets(street, info.betweenCrossStreets, searchCity, o45Points);
       if (fix?.newStreet) {
         const escapedOld = street.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const reOld = new RegExp(escapedOld, 'gi');
@@ -1179,6 +1259,7 @@ async function locateFromAiInfo(info) {
   }
 
   const queries = [
+    street && locality ? `${street}, ${locality}` : '',
     rawAddr,
     street && cityPart ? `${street}, ${cityPart}` : '',
     street,
@@ -1190,7 +1271,7 @@ async function locateFromAiInfo(info) {
   if (uniqueQueries.length) state.currentAddress = uniqueQueries[0];
 
   for (const q of uniqueQueries) {
-    const hit = await geocodeSingleQuery(q, '');
+    const hit = await geocodeSingleQuery(q, searchCity, localityAnchor);
     if (hit) {
       state.currentAddress = hit.label;
       setCenter(hit.lat, hit.lon, true);
@@ -1471,13 +1552,15 @@ const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekend
   * Kig nøje i nærbilledet (Billede 2) lige ved spærringen: Hvis en unavngiven sidevej/stikvej grener ud fra den spærrede vej lige ved/under/over spærringen, angiv hvilken retning sidevejen går i ("sideRoadDir": "west", "east", "north" eller "south"), og om spærringen ligger "north", "south", "east", "west" for eller "at" den sidevej ("closureOffsetFromSideRoad"). Ellers sæt begge til null. Hvis spærringen har et rigtigt navngivet kryds eller husnummer i "closureLocations", sæt "relativeLocation" til null.
 - L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
 - O41 / gule skilte med sort pil eller gul linje = OMKØRSEL ("detourDescription") — må IKKE forveksles med selve spærringen.
-- Sæt "address" til den vej, hvor skiltet/spærringen faktisk sidder + postnr. og by (ikke automatisk hovedvejen fra titlen).`;
+- LANDSBYER & POSTBYER ("locality"): Hvis vejarbejdet ligger i en landsby eller mindre by der deler postnummer med en større by (fx "Lendum" i postnummer "9870 Sindal"), SKAL du udfylde "locality": "Lendum" og ALTID medtage landsbynavnet i både "address" og "closureLocations" (fx "Søndergade & Kirkestræde, Lendum, 9870 Sindal") — skriv aldrig kun postbyen "9870 Sindal"! Læs desuden bogstaveringen på små/skrå gadenavne ekstra omhyggeligt (fx "Vaskerivej", "Skærumvej").
+- Sæt "address" til den vej, hvor skiltet/spærringen faktisk sidder + evt. landsby + postnr. og by (ikke automatisk hovedvejen fra titlen).`;
 
 const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JSON-kodeblok i dette format (ingen ekstra forklaring):
 \`\`\`json
 {
   "title": "projektnavn",
-  "address": "vejnavn + evt. husnr + postnr + by",
+  "locality": "landsby/bydel hvis forskellig fra postby (fx Lendum), ellers tom streng",
+  "address": "vejnavn + evt. husnr + evt. landsby + postnr + by",
   "lat": null,
   "lon": null,
   "closureLocations": ["præcis adresse/husnr eller vejkryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
@@ -1576,7 +1659,7 @@ async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, on
     ? '\n- VIGTIGT OM BILLEDE 1 + BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Billede 2 er et skarpt zoom-udsnit af arbejdsområdet. Brug BILLEDE 2 til nøjagtigt at aflæse O45-skilte, pilene og vejnavnene — men tjek ALTID også BILLEDE 1 (hele planen) for yderligere O45-skilte længere oppe/nede ad vejen, som evt. blev skåret af i nærbilledet, så ALLE spærrings-ender kommer med i "closureLocations".'
     : '';
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
-{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"betweenCrossStreets":[],"relativeLocation":null,"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
+{"title":"","locality":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"betweenCrossStreets":[],"relativeLocation":null,"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${DANISH_SIGNS_GUIDE}
 VIGTIGT:
 - Start med at tælle ALLE rød/hvide O45-spærrebomme (både vandrette og lodrette — også dem lige under en gul F14-pil eller ved et vejnummer som [585]!), C21-skilte og runde sort/hvide vejarbejder-ikoner (figur med skovl, fx på NT-kort). Hvis en hovedvej ved en O45-bom kun viser et vejnummer (fx 585) i nærbilledet, så find vejens rigtige navn (fx Gærumvej) på billede 1 (hele planen).
