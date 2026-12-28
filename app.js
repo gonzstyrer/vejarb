@@ -1,8 +1,6 @@
 // vejarb — Frontend app (virker både via server.js og direkte på GitHub Pages)
 
 const GEMINI_KEY_STORAGE = 'vejarb_gemini_key';
-const AI_LESSONS_STORAGE = 'vejarb_ai_lessons_v1';
-const MAX_AI_LESSONS = 20;
 const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.min.mjs';
 const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.worker.min.mjs';
 
@@ -1249,7 +1247,6 @@ async function handleFile(file) {
   $('dropzone-empty').classList.add('hidden');
   $('dropzone-preview').classList.remove('hidden');
   $('ai-box').classList.add('hidden');
-  $('ai-learn-box').classList.add('hidden');
   $('crop-preview-box').classList.add('hidden');
   state.extractedText = '';
   state.fileName = file.name || '';
@@ -1416,45 +1413,6 @@ async function runAiAnalysis(localKey) {
   }
 }
 
-function loadAiLessons() {
-  try {
-    const raw = localStorage.getItem(AI_LESSONS_STORAGE);
-    const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr) ? arr : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveAiLessons(list) {
-  localStorage.setItem(AI_LESSONS_STORAGE, JSON.stringify(list.slice(0, MAX_AI_LESSONS)));
-  updateLessonUi();
-}
-
-function updateLessonUi() {
-  const list = loadAiLessons();
-  const countEl = $('ai-lesson-count');
-  const clearEl = $('btn-clear-lessons');
-  if (countEl) countEl.textContent = String(list.length);
-  if (clearEl) clearEl.classList.toggle('hidden', list.length === 0);
-}
-
-function getAiLessonsPromptBlock() {
-  const list = loadAiLessons();
-  if (!list.length) return '';
-  const lines = list.map((it, idx) => {
-    const parts = [];
-    if (it.aiAddress || it.aiClosedStreet) parts.push(`AI gættede: "${it.aiAddress || it.aiClosedStreet}"`);
-    if (it.correctAddress) parts.push(`Rigtig adresse: "${it.correctAddress}"`);
-    else if (Number.isFinite(it.correctLat) && Number.isFinite(it.correctLon)) {
-      parts.push(`Rigtigt punkt: ${it.correctLat}, ${it.correctLon}`);
-    }
-    if (it.note) parts.push(`Regel: ${it.note}`);
-    return `${idx + 1}. ${parts.join(' -> ')}`;
-  });
-  return `\nTidligere rettelser/regler fra brugeren (lær af disse):\n${lines.join('\n')}`;
-}
-
 function renderAiBox(info, labelPrefix, locatedVia = '') {
   const aiBox = $('ai-box');
   const signsText = Array.isArray(info.signsFound) && info.signsFound.length ? info.signsFound.join(', ') : '';
@@ -1493,34 +1451,7 @@ function renderAiBox(info, labelPrefix, locatedVia = '') {
     </details>
   `;
   aiBox.classList.remove('hidden');
-  $('ai-learn-box').classList.remove('hidden');
-  updateLessonUi();
 }
-
-$('btn-save-lesson').addEventListener('click', () => {
-  const note = $('ai-lesson-note').value.trim();
-  const correctAddress = ($('address-input')?.value || state.currentAddress || '').trim();
-  const list = loadAiLessons();
-  list.unshift({
-    date: new Date().toISOString().slice(0, 10),
-    aiTitle: state.aiInfo?.title || '',
-    aiAddress: state.aiInfo?.address || '',
-    aiClosedStreet: state.aiInfo?.closedStreet || '',
-    correctAddress,
-    correctLat: Number(state.lat.toFixed(6)),
-    correctLon: Number(state.lon.toFixed(6)),
-    note,
-  });
-  saveAiLessons(list);
-  $('ai-lesson-note').value = '';
-  setStatus(`Rettelse gemt til AI-hukommelse (${Math.min(list.length, MAX_AI_LESSONS)}/${MAX_AI_LESSONS}).`);
-});
-
-$('btn-clear-lessons').addEventListener('click', () => {
-  localStorage.removeItem(AI_LESSONS_STORAGE);
-  updateLessonUi();
-  setStatus('AI-hukommelsen er nulstillet.');
-});
 
 const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
 - HØJESTE PRIORITET — SKILTETS FAKTISKE PLACERING, PIL & VEJNAVNESKIFT VED KRYDS: Ignorér vejnavnet i projektets overskrift/titel OG i filnavnet på almindelige skilteplaner (brug KUN filnavn som vejnavne-hint på NT-omlægningskort med NT-logo)! Mange danske gader skifter navn på hver side af en krydsende hovedvej (fx "Lundevej" vest for Barfredsvej bliver til "Fasanvej" øst for Barfredsvej mod Ørnevej — og begge sider kan have husnummer 4-6!). Kig derfor altid visuelt på selve kortet, følg pilen fra hvert O45-/C21-skilt ind på den konkrete vej, tjek hvilken SIDE af hovedkrydset spærringen ligger på (mellem hvilke to tværveje/landemærker, fx mellem Barfredsvej og Ørnevej), og angiv altid de to nærmeste krydsende tværveje på hver side af spærringen i "betweenCrossStreets" (fx ["Barfredsvej", "Ørnevej"]).
@@ -1565,11 +1496,9 @@ VIGTIGT: "lat" og "lon" må KUN udfyldes hvis præcise GPS-koordinater står skr
 
 $('btn-copy-copilot-prompt').addEventListener('click', async () => {
   const extraInfo = $('extra-info-input')?.value.trim() || '';
-  const lessonsBlock = getAiLessonsPromptBlock();
   const fullPrompt = [
     COPILOT_PROMPT,
     state.fileName ? `Filnavn: ${state.fileName}` : '',
-    lessonsBlock,
     extraInfo ? `Yderligere info: ${extraInfo}` : '',
   ]
     .filter(Boolean)
@@ -1643,7 +1572,6 @@ async function listGeminiFlashModels(apiKey) {
 }
 
 async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress, cropBase64 = null, cropMime = 'image/jpeg') {
-  const lessonsBlock = getAiLessonsPromptBlock();
   const cropHint = cropBase64
     ? '\n- VIGTIGT OM BILLEDE 1 + BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Billede 2 er et skarpt zoom-udsnit af arbejdsområdet. Brug BILLEDE 2 til nøjagtigt at aflæse O45-skilte, pilene og vejnavnene — men tjek ALTID også BILLEDE 1 (hele planen) for yderligere O45-skilte længere oppe/nede ad vejen, som evt. blev skåret af i nærbilledet, så ALLE spærrings-ender kommer med i "closureLocations".'
     : '';
@@ -1657,7 +1585,6 @@ VIGTIGT:
 - Hvis 2+ O45-bomme står i vinkel omkring selve et kryds (så tværvejen også spærres i krydset), skriv da det kryds i "closedIntersections" (ellers lad "closedIntersections" være []).
 - Lad IKKE projektets titel bestemme "closedStreet" eller "address" — brug kun titlen til by og postnummer, og sæt "closedStreet"/"address" ud fra hvor O45-skiltene faktisk sidder.
 - "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!${cropHint}
-${lessonsBlock}
 ${extractedText ? `PDF-tekst:\n${extractedText.slice(0, 2500)}` : ''}`;
   const parts = [
     { text: prompt },
@@ -1735,7 +1662,6 @@ $('btn-clear-file').addEventListener('click', (e) => {
   $('dropzone-preview').classList.add('hidden');
   $('dropzone-empty').classList.remove('hidden');
   $('ai-box').classList.add('hidden');
-  $('ai-learn-box').classList.add('hidden');
   $('ai-action-row').classList.add('hidden');
   $('crop-preview-box').classList.add('hidden');
   state.imageBase64 = null;
@@ -2451,7 +2377,6 @@ $('btn-save-settings').addEventListener('click', () => {
 
 // Init: check if local server API is running
 (async () => {
-  updateLessonUi();
   setCenter(state.lat, state.lon, true);
   try {
     const resp = await fetch('/api/config');
