@@ -540,13 +540,13 @@ function orderPointsEndToEnd(pts) {
   });
 }
 
-async function snapClosureLineToRoad(o45Points) {
+async function snapClosureLineToRoad(o45Points, maxDirectDist = 3000) {
   const fallback = o45Points.map((p) => [Number(p.lat.toFixed(6)), Number(p.lon.toFixed(6))]);
   if (o45Points.length < 2) return fallback;
   const pStart = o45Points[0];
   const pEnd = o45Points[o45Points.length - 1];
   const directDist = distMeters(pStart, pEnd);
-  if (directDist < 5 || directDist > 3000) return fallback;
+  if (directDist < 5 || directDist > maxDirectDist) return fallback;
 
   const fetchRoute = async (pts) => {
     try {
@@ -699,6 +699,79 @@ async function geocodeSingleQuery(q, cityPart = '', anchorPt = null) {
   return null;
 }
 
+function isSpecificClosureLoc(q) {
+  if (isIntersectionQuery(q)) return true;
+  const clean = normalizeGeoQuery(q);
+  const mainPart = clean.split(',')[0].trim();
+  return /\s\d+[a-z]?$/i.test(mainPart);
+}
+
+function slicePolyByDistance(poly, startDist, endDist, refLat) {
+  if (poly.length < 2 || endDist <= startDist) return poly;
+  const out = [];
+  let acc = 0;
+  for (let i = 1; i < poly.length; i++) {
+    const a = poly[i - 1];
+    const b = poly[i];
+    const [ax, ay] = toMetersXY(a[0], a[1], refLat);
+    const [bx, by] = toMetersXY(b[0], b[1], refLat);
+    const segLen = Math.hypot(bx - ax, by - ay);
+    if (segLen < 1e-6) continue;
+    const segStart = acc;
+    const segEnd = acc + segLen;
+    if (segEnd >= startDist && segStart <= endDist) {
+      const f0 = Math.max(0, (startDist - segStart) / segLen);
+      const f1 = Math.min(1, (endDist - segStart) / segLen);
+      const p0 = [
+        Number((a[0] + (b[0] - a[0]) * f0).toFixed(6)),
+        Number((a[1] + (b[1] - a[1]) * f0).toFixed(6)),
+      ];
+      const p1 = [
+        Number((a[0] + (b[0] - a[0]) * f1).toFixed(6)),
+        Number((a[1] + (b[1] - a[1]) * f1).toFixed(6)),
+      ];
+      if (!out.length) out.push(p0);
+      out.push(p1);
+    }
+    acc = segEnd;
+    if (acc >= endDist) break;
+  }
+  return out.length >= 2 ? out : poly;
+}
+
+async function locateViaRelativeHint(rel, cityPart) {
+  if (!rel || !rel.from || !rel.to) return null;
+  const rawFrac = Number(rel.fraction);
+  const frac = Number.isFinite(rawFrac) ? Math.max(0.05, Math.min(0.95, rawFrac)) : 0.5;
+  const pFrom = await geocodeSingleQuery(String(rel.from), cityPart, null);
+  if (!pFrom) return null;
+  const pTo = await geocodeSingleQuery(String(rel.to), cityPart, pFrom);
+  if (!pTo || distMeters(pFrom, pTo) < 40) return null;
+
+  const routePts = await snapClosureLineToRoad([pFrom, pTo], 15000);
+  if (routePts.length < 2) return null;
+  const refLat = routePts[0][0];
+  const totalLen = polyLengthM(routePts, refLat);
+  if (totalLen < 30) return null;
+
+  const centerDist = totalLen * frac;
+  const halfSpan = Math.min(45, Math.max(20, totalLen * 0.08));
+  const slice = slicePolyByDistance(
+    routePts,
+    Math.max(0, centerDist - halfSpan),
+    Math.min(totalLen, centerDist + halfSpan),
+    refLat
+  );
+  const midPt = slice[Math.floor(slice.length / 2)];
+  return {
+    pts: slice,
+    midPt,
+    pct: Math.round(frac * 100),
+    fromLabel: String(rel.from).split(',')[0].trim(),
+    toLabel: String(rel.to).split(',')[0].trim(),
+  };
+}
+
 async function locateFromAiInfo(info) {
   state.closurePts = [];
   state.detourPts = [];
@@ -727,6 +800,19 @@ async function locateFromAiInfo(info) {
     const normLoc = normStreetName(String(locStr || '').split(',')[0]);
     return Boolean(normLoc && closedInters.some((ci) => normLoc.includes(ci) || ci.includes(normLoc)));
   };
+
+  const hasSpecificLoc = closureLocs.some(isSpecificClosureLoc);
+  if (!hasSpecificLoc && info?.relativeLocation?.from && info?.relativeLocation?.to) {
+    const relHit = await locateViaRelativeHint(info.relativeLocation, cityPart);
+    if (relHit) {
+      state.currentAddress = rawAddr || `${street}${cityPart ? `, ${cityPart}` : ''}`;
+      setCenter(relHit.midPt[0], relHit.midPt[1], false);
+      state.closurePts = relHit.pts;
+      redrawUserLines();
+      map.fitBounds(L.latLngBounds(state.closurePts), { padding: [70, 70], maxZoom: 16 });
+      return `relativ placering (~${relHit.pct}% fra ${relHit.fromLabel} mod ${relHit.toLabel})`;
+    }
+  }
 
   if (closureLocs.length) {
     // Geocode exact addresses first so intersections can use them as an anchor point
@@ -1132,7 +1218,10 @@ const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekend
   * Den mørkegrå/sorte streg er busrutens normale rute, og den røde stiplede streg er omkørslen. Spærrebommene og vejarbejder-ikonet sidder direkte på den spærrede strækning af den mørkegrå rute-streg.
   * Pas særligt på PARALLELLE HOVEDVEJE (fx Mariagervej ved siden af Jyllandsvej): Tjek nøje hvilken af de parallelle veje den mørkegrå streg + spærrebommene faktisk ligger på (sammenhold vejnavnet langs den grå streg, omkørslen, søer/bassiner/kvarternavne og filnavnet — et vejnavn i filnavnet på et NT-kort er et stærkt hint til den spærrede vej, som du skal verificere visuelt mod kortet).
   * Brug KUN husnumre i "closureLocations" hvis et husnummer rent faktisk står trykt på en bygning/parcel i selve kortet (aldrig busrutenumre eller gæt!). Hvis der ikke står husnumre ved O45-bommen, skriv i stedet de nærmeste RIGTIGE kryds eller nærmeste kvarter/stednavn langs selve den spærrede vej (fx "Jyllandsvej & Kirkedal, 9500 Hobro" eller "Jyllandsvej & Mariagervej, 9500 Hobro"). Skriv KUN "Vej A & Vej B" hvis Vej B faktisk møder eller ligger direkte ved den spærrede vej (aldrig en sidevej til en parallel hovedvej).
-- C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller rød markering = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
+- C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller røde tværstreger/markeringer hen over en vej (fx på Google Maps-omkørselskort) = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
+- RELATIV PLACERING PÅ LANDEVEJE ("relativeLocation"): Hvis spærringen (røde tværstreger, O45-bomme eller vejarbejder-ikon) ligger ude på en lang vej UDEN synligt husnummer og UDEN en navngivet sidevej lige ved spærringen (fx ved et vandløb/bro mellem to kryds):
+  * Opfind IKKE et falsk kryds eller husnummer i "closureLocations".
+  * Udfyld i stedet "relativeLocation": {"from": "nærmeste navngivne kryds i den ene ende (Vej A & Vej B, postnr by)", "to": "nærmeste navngivne kryds i den anden ende (Vej A & Vej C, postnr by)", "fraction": <tal mellem 0.05 og 0.95>}, hvor "fraction" måles visuelt på oversigtskortet (Billede 1) som hvor langt spærringen ligger fra "from" mod "to" (fx 0.25 = en fjerdedel fra "from", 0.50 = midtvejs, 0.72 = ca. tre fjerdedele fra "from" mod "to"). Brug gerne omkørslens start- og slutkryds langs den spærrede vej! Ellers sæt "relativeLocation" til null.
 - L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
 - O41 / gule skilte med sort pil eller gul linje = OMKØRSEL ("detourDescription") — må IKKE forveksles med selve spærringen.
 - Sæt "address" til den vej, hvor skiltet/spærringen faktisk sidder + postnr. og by (ikke automatisk hovedvejen fra titlen).`;
@@ -1146,6 +1235,7 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
   "lon": null,
   "closureLocations": ["præcis adresse/husnr eller vejkryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
   "closedIntersections": ["kryds der selv er spærret af 2+ O45-bomme i vinkel (ellers tom liste [])"],
+  "relativeLocation": null,
   "signsFound": ["kort liste over hvilke skilte du ser og hvor"],
   "closedStreet": "navn på spærret vej",
   "closedDescription": "præcis strækning der er fysisk spærret (fra-til)",
@@ -1241,7 +1331,7 @@ async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, on
     ? '\n- VIGTIGT OM BILLEDE 1 + BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Billede 2 er et skarpt zoom-udsnit af arbejdsområdet. Brug BILLEDE 2 til nøjagtigt at aflæse O45-skilte, pilene og vejnavnene — men tjek ALTID også BILLEDE 1 (hele planen) for yderligere O45-skilte længere oppe/nede ad vejen, som evt. blev skåret af i nærbilledet, så ALLE spærrings-ender kommer med i "closureLocations".'
     : '';
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
-{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
+{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"relativeLocation":null,"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${DANISH_SIGNS_GUIDE}
 VIGTIGT:
 - Start med at tælle ALLE rød/hvide O45-spærrebomme (både vandrette og lodrette — også dem lige under en gul F14-pil eller ved et vejnummer som [585]!), C21-skilte og runde sort/hvide vejarbejder-ikoner (figur med skovl, fx på NT-kort). Hvis en hovedvej ved en O45-bom kun viser et vejnummer (fx 585) i nærbilledet, så find vejens rigtige navn (fx Gærumvej) på billede 1 (hele planen).

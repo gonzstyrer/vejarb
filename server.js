@@ -415,18 +415,20 @@ Udtræk følgende som ren JSON (uden markdown-kodeblok):
   "lon": <tal eller null hvis ikke synlig>,
   "closureLocations": ["præcis adresse eller kryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
   "closedIntersections": ["kryds der selv er spærret af 2+ O45-bomme i vinkel (ellers [])"],
+  "relativeLocation": null,
   "signsFound": ["kort liste over fundne skilte"],
   "closedStreet": "navn på den spærrede vej",
   "closedDescription": "præcis beskrivelse af hvilken strækning der er spærret (fra-til)",
-  "detourDescription": "beskrivelse af gul eller rød stiplet omkørsel hvis vist, ellers tom streng",
+  "detourDescription": "beskrivelse af gul, grøn eller rød stiplet omkørsel hvis vist, ellers tom streng",
   "blindVejInfo": "hvor der er skiltet med blind vej",
   "notes": "vigtige detaljer om kryds der stadig er åbne eller lukkede"
 }
-VIGTIGT FOR NT-OMLÆGNINGSKORT (NT-logo / MapCentia):
+VIGTIGT FOR NT-OMLÆGNINGSKORT (NT-logo / MapCentia) & LANDEVEJE:
 - Tal i små grå ruteskjolde (fx [158], [200], [81]) og tal forrest i filnavnet er BUSRUTENUMRE — de må ALDRIG bruges som husnummer!
 - Den mørkegrå streg er busrutens normale rute (her sidder O45-spærrebomme og rundt vejarbejder-ikon); den røde stiplede streg er omkørslen.
 - Pas særligt på parallelle hovedveje: sammenhold den mørkegrå streg, omkørslen, landemærker og evt. vejnavn i filnavnet.
-- Brug kun husnumre i "closureLocations" hvis husnummeret faktisk står trykt på kortet; ellers nærmeste rigtige kryds eller stednavn langs selve den spærrede vej.${cropHint}
+- Røde tværstreger hen over en vej (fx på Google Maps-omkørselskort) er også en fysisk spærring.
+- Hvis spærringen ligger på en lang landevej uden husnummer/sidevej lige ved spærringen, udfyld "relativeLocation": {"from": "kryds 1, postnr by", "to": "kryds 2, postnr by", "fraction": 0.05..0.95} ud fra spærringens visuelle position på oversigtskortet (ellers null).${cropHint}
 ${extractedText ? `\nUdtrukket tekst / filnavn fra dokumentet:\n${extractedText.slice(0, 3000)}` : ''}`;
 
   const parts = [
