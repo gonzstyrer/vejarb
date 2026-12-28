@@ -11,6 +11,7 @@ const state = {
   lon: 9.920588,
   drawMode: null, // 'closure' | 'detour' | null
   closurePts: [],
+  extraClosureSegments: [],
   detourPts: [],
   hasServerApi: false,
   hasServerGeminiKey: false,
@@ -61,49 +62,80 @@ function setCenter(lat, lon, pan = true) {
   if (pan) map.setView([state.lat, state.lon], Math.max(map.getZoom(), 15));
 }
 
+function getAllClosureSegments() {
+  const segs = [];
+  if (state.closurePts.length >= 2) segs.push(state.closurePts);
+  for (const extra of state.extraClosureSegments || []) {
+    if (Array.isArray(extra) && extra.length >= 2) segs.push(extra);
+  }
+  return segs;
+}
+
 function redrawUserLines() {
   layerDraw.clearLayers();
-  let closurePoly = null;
-  if (state.closurePts.length > 1) {
-    closurePoly = L.polyline(state.closurePts, { color: '#dc2626', weight: 6, opacity: 0.9 }).addTo(layerDraw);
-  }
-  const handleIndices =
-    state.closurePts.length <= 2
-      ? state.closurePts.map((_, i) => i)
-      : [0, state.closurePts.length - 1];
-  handleIndices.forEach((idx) => {
-    const pt = state.closurePts[idx];
-    const handle = L.marker(pt, {
-      draggable: true,
-      icon: L.divIcon({
-        className: 'closure-handle-wrap',
-        html: '<span class="closure-handle"></span>',
-        iconSize: [14, 14],
-        iconAnchor: [7, 7],
-      }),
-    })
-      .addTo(layerDraw)
-      .bindTooltip(idx === 0 ? 'Spærring start (træk for at flytte)' : 'Spærring slut (træk for at flytte)', {
-        direction: 'top',
-        offset: [0, -8],
+
+  const drawSegmentWithHandles = (getSeg, setSeg, isPrimary) => {
+    const seg = getSeg();
+    if (!seg || !seg.length) return;
+    let poly = null;
+    if (seg.length > 1) {
+      poly = L.polyline(seg, { color: '#dc2626', weight: 6, opacity: 0.9 }).addTo(layerDraw);
+    }
+    const handleIndices = seg.length <= 2 ? seg.map((_, i) => i) : [0, seg.length - 1];
+    handleIndices.forEach((origIdx) => {
+      let curIdx = origIdx;
+      const pt = seg[origIdx];
+      const handle = L.marker(pt, {
+        draggable: true,
+        icon: L.divIcon({
+          className: 'closure-handle-wrap',
+          html: '<span class="closure-handle"></span>',
+          iconSize: [14, 14],
+          iconAnchor: [7, 7],
+        }),
+      })
+        .addTo(layerDraw)
+        .bindTooltip(
+          origIdx === 0 ? 'Spærring start (træk for at flytte)' : 'Spærring slut (træk for at flytte)',
+          { direction: 'top', offset: [0, -8] }
+        );
+      handle.on('drag', () => {
+        const p = handle.getLatLng();
+        const moved = [Number(p.lat.toFixed(6)), Number(p.lng.toFixed(6))];
+        let cur = getSeg();
+        if (cur.length > 2) {
+          const other = cur[curIdx === 0 ? cur.length - 1 : 0];
+          cur = curIdx === 0 ? [moved, other] : [other, moved];
+          curIdx = curIdx === 0 ? 0 : 1;
+        } else {
+          cur = [...cur];
+          cur[curIdx] = moved;
+        }
+        setSeg(cur);
+        if (poly) poly.setLatLngs(cur);
       });
-    handle.on('drag', () => {
-      const p = handle.getLatLng();
-      const moved = [Number(p.lat.toFixed(6)), Number(p.lng.toFixed(6))];
-      if (state.closurePts.length > 2) {
-        const other = state.closurePts[idx === 0 ? state.closurePts.length - 1 : 0];
-        state.closurePts = idx === 0 ? [moved, other] : [other, moved];
-        idx = idx === 0 ? 0 : 1;
-      } else {
-        state.closurePts[idx] = moved;
-      }
-      if (closurePoly) closurePoly.setLatLngs(state.closurePts);
+      handle.on('dragend', () => {
+        if (!isPrimary) return;
+        const cur = getSeg();
+        const mid = cur[Math.floor(cur.length / 2)];
+        if (mid) setCenter(mid[0], mid[1], false);
+      });
     });
-    handle.on('dragend', () => {
-      const mid = state.closurePts[Math.floor(state.closurePts.length / 2)];
-      if (mid) setCenter(mid[0], mid[1], false);
-    });
+  };
+
+  drawSegmentWithHandles(
+    () => state.closurePts,
+    (v) => { state.closurePts = v; },
+    true
+  );
+  (state.extraClosureSegments || []).forEach((_, segIdx) => {
+    drawSegmentWithHandles(
+      () => state.extraClosureSegments[segIdx],
+      (v) => { state.extraClosureSegments[segIdx] = v; },
+      false
+    );
   });
+
   if (state.detourPts.length === 1) {
     L.circleMarker(state.detourPts[0], { radius: 6, color: '#d97706', fillOpacity: 0.9 }).addTo(layerDraw);
   } else if (state.detourPts.length > 1) {
@@ -141,6 +173,7 @@ $('btn-draw-closure').addEventListener('click', () => setDrawMode('closure'));
 $('btn-draw-detour').addEventListener('click', () => setDrawMode('detour'));
 $('btn-clear-draw').addEventListener('click', () => {
   state.closurePts = [];
+  state.extraClosureSegments = [];
   state.detourPts = [];
   setDrawMode(null);
   redrawUserLines();
@@ -724,7 +757,7 @@ function isIntersectionQuery(q) {
   return Boolean(m && m[1].trim() && m[2].trim() && !/^\d+[a-z]?$/i.test(m[2].trim()));
 }
 
-async function geocodeSingleQuery(q, cityPart = '', anchorPt = null) {
+async function geocodeSingleQuery(q, cityPart = '', anchorPt = null, allowLooseFallback = true) {
   const clean = normalizeGeoQuery(q);
   if (!clean) return null;
   const hasCity = /\b\d{4}\b|,/.test(clean);
@@ -740,10 +773,14 @@ async function geocodeSingleQuery(q, cityPart = '', anchorPt = null) {
     if (roadA && roadB && !/^\d+[a-z]?$/i.test(roadB)) {
       const interHit = await geocodeIntersectionOSM(roadA, roadB, tailCity, anchorPt);
       if (interHit) return { ...interHit, via: 'OSM kryds' };
+      if (!allowLooseFallback) return null;
       const roadFallback =
         (await geocodeAddressNominatim(`${roadA}${tailCity ? `, ${tailCity}` : ''}`, anchorPt)) ||
         (await geocodeAddressPhoton(`${roadA}${tailCity ? `, ${tailCity}` : ''}`, anchorPt));
-      if (roadFallback) return { ...roadFallback, via: 'OpenStreetMap' };
+      if (roadFallback && (!anchorPt || distMeters(roadFallback, anchorPt) <= 600)) {
+        return { ...roadFallback, via: 'OpenStreetMap' };
+      }
+      return null;
     }
   }
 
@@ -1141,6 +1178,7 @@ async function geocodeLocalityAnchor(locality) {
 
 async function locateFromAiInfo(info) {
   state.closurePts = [];
+  state.extraClosureSegments = [];
   state.detourPts = [];
   redrawUserLines();
 
@@ -1192,9 +1230,10 @@ async function locateFromAiInfo(info) {
     const geocodeClosureList = async (locs, initialAnchor = null) => {
       const results = new Array(locs.length).fill(null);
       let anchorPt = initialAnchor;
+      const allowLoose = locs.length === 1;
       for (let i = 0; i < locs.length; i++) {
         if (!isIntersectionQuery(locs[i])) {
-          const hit = await geocodeSingleQuery(locs[i], searchCity, anchorPt);
+          const hit = await geocodeSingleQuery(locs[i], searchCity, anchorPt, allowLoose);
           if (hit) {
             results[i] = hit;
             if (!anchorPt) anchorPt = hit;
@@ -1203,7 +1242,7 @@ async function locateFromAiInfo(info) {
       }
       for (let i = 0; i < locs.length; i++) {
         if (isIntersectionQuery(locs[i])) {
-          const hit = await geocodeSingleQuery(locs[i], searchCity, anchorPt);
+          const hit = await geocodeSingleQuery(locs[i], searchCity, anchorPt, allowLoose);
           if (hit) {
             results[i] = {
               ...hit,
@@ -1214,7 +1253,21 @@ async function locateFromAiInfo(info) {
           }
         }
       }
-      return results.filter(Boolean);
+      let pts = results.filter(Boolean);
+      // Outlier guard: if 3+ points and a cluster of >= 2 lies within 600 m of median, drop points > 1200 m away
+      if (pts.length >= 3) {
+        const sortedLat = [...pts].map((p) => p.lat).sort((a, b) => a - b);
+        const sortedLon = [...pts].map((p) => p.lon).sort((a, b) => a - b);
+        const med = {
+          lat: sortedLat[Math.floor(sortedLat.length / 2)],
+          lon: sortedLon[Math.floor(sortedLon.length / 2)],
+        };
+        const closeCount = pts.filter((p) => distMeters(p, med) <= 600).length;
+        if (closeCount >= 2) {
+          pts = pts.filter((p) => distMeters(p, med) <= 1200);
+        }
+      }
+      return pts;
     };
 
     let o45Points = await geocodeClosureList(effectiveClosureLocs, localityAnchor);
@@ -1371,6 +1424,7 @@ async function handleFile(file) {
   state.cropMime = null;
   state.aiInfo = null;
   state.closurePts = [];
+  state.extraClosureSegments = [];
   state.detourPts = [];
   redrawUserLines();
 
@@ -1510,7 +1564,19 @@ async function runAiAnalysis(localKey) {
     }
 
     state.aiInfo = info;
-    const locatedVia = await locateFromAiInfo(info);
+    let locatedVia = await locateFromAiInfo(info);
+
+    // Pass 2: Visual Map Grounding against a real stitched OpenStreetMap tile image with 0-1000 coordinate grid
+    if (locatedVia && (localKey || state.hasServerGeminiKey)) {
+      try {
+        aiBox.textContent = '🗺️ Finjusterer spærring mod OpenStreetMap-kort...';
+        const groundedVia = await refineClosureWithOsmVisualGround(localKey, info, (msg) => {
+          aiBox.textContent = msg;
+        });
+        if (groundedVia) locatedVia = groundedVia;
+      } catch {}
+    }
+
     renderAiBox(info, '🤖 AI-aflæsning', locatedVia);
     setStatus(
       locatedVia
@@ -1657,7 +1723,10 @@ $('copilot-paste-input').addEventListener('paste', () => {
   setTimeout(() => applyCopilotText($('copilot-paste-input').value), 50);
 });
 
+let cachedFlashModels = null;
+
 async function listGeminiFlashModels(apiKey) {
+  if (cachedFlashModels) return cachedFlashModels;
   const fallback = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite'];
   try {
     const resp = await fetch(
@@ -1682,7 +1751,8 @@ async function listGeminiFlashModels(apiKey) {
       if (rDiff !== 0) return rDiff;
       return b.localeCompare(a);
     });
-    return [...new Set([...candidates, ...fallback])];
+    cachedFlashModels = [...new Set([...candidates, ...fallback])];
+    return cachedFlashModels;
   } catch {
     return fallback;
   }
@@ -1756,6 +1826,342 @@ ${extractedText ? `PDF-tekst:\n${extractedText.slice(0, 2500)}` : ''}`;
   throw new Error(lastError);
 }
 
+// =========================================================================
+// Pass 2: Visual Map Grounding against stitched OpenStreetMap tiles (0-1000 grid)
+// =========================================================================
+function lonToTileFloat(lon, zoom) {
+  return ((lon + 180) / 360) * Math.pow(2, zoom);
+}
+
+function latToTileFloat(lat, zoom) {
+  const rad = (lat * Math.PI) / 180;
+  return ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * Math.pow(2, zoom);
+}
+
+function gridXYToLatLon(x, y, meta) {
+  const tx = meta.topLeftTileX + (x / 1000) * meta.spanTiles;
+  const ty = meta.topLeftTileY + (y / 1000) * meta.spanTiles;
+  const n = Math.pow(2, meta.zoom);
+  const lon = (tx / n) * 360 - 180;
+  const latRad = Math.atan(Math.sinh(Math.PI * (1 - (2 * ty) / n)));
+  const lat = (latRad * 180) / Math.PI;
+  return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) };
+}
+
+function pickOsmGridZoom() {
+  const pts = state.closurePts.length >= 2 ? state.closurePts : [[state.lat, state.lon]];
+  let maxSpan = 0;
+  for (let i = 0; i < pts.length; i++) {
+    for (let j = i + 1; j < pts.length; j++) {
+      const d = distMeters({ lat: pts[i][0], lon: pts[i][1] }, { lat: pts[j][0], lon: pts[j][1] });
+      if (d > maxSpan) maxSpan = d;
+    }
+  }
+  if (maxSpan > 3200) return null; // Very long rural corridor (>3.2 km), keep Pass 1
+  if (maxSpan > 1300) return 14;
+  if (maxSpan > 450) return 15;
+  return 16;
+}
+
+function loadImageWithTimeout(url, timeoutMs = 6000) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const timer = setTimeout(() => resolve(null), timeoutMs);
+    img.onload = () => {
+      clearTimeout(timer);
+      resolve(img);
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
+async function buildOsmGridReference(centerLat, centerLon, zoom) {
+  const spanTiles = 3;
+  const sizePx = spanTiles * 256; // 768x768
+  const cxTile = lonToTileFloat(centerLon, zoom);
+  const cyTile = latToTileFloat(centerLat, zoom);
+  const topLeftTileX = cxTile - spanTiles / 2;
+  const topLeftTileY = cyTile - spanTiles / 2;
+
+  const minTx = Math.floor(topLeftTileX);
+  const maxTx = Math.floor(topLeftTileX + spanTiles);
+  const minTy = Math.floor(topLeftTileY);
+  const maxTy = Math.floor(topLeftTileY + spanTiles);
+
+  const jobs = [];
+  for (let ty = minTy; ty <= maxTy; ty++) {
+    for (let tx = minTx; tx <= maxTx; tx++) {
+      const url = `https://tile.openstreetmap.org/${zoom}/${tx}/${ty}.png`;
+      jobs.push(loadImageWithTimeout(url, 6000).then((img) => ({ tx, ty, img })));
+    }
+  }
+  const tiles = await Promise.all(jobs);
+  const loadedCount = tiles.filter((t) => t.img).length;
+  if (loadedCount < 6) return null;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = sizePx;
+  canvas.height = sizePx;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, sizePx, sizePx);
+
+  for (const { tx, ty, img } of tiles) {
+    if (!img) continue;
+    const dx = Math.round((tx - topLeftTileX) * 256);
+    const dy = Math.round((ty - topLeftTileY) * 256);
+    ctx.drawImage(img, dx, dy, 256, 256);
+  }
+
+  // Draw crisp 100..900 blue dashed coordinate grid with white label pills
+  ctx.save();
+  ctx.strokeStyle = 'rgba(37, 99, 235, 0.45)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 4]);
+  ctx.font = 'bold 12px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.textBaseline = 'middle';
+  for (let v = 100; v <= 900; v += 100) {
+    const pos = (v / 1000) * sizePx;
+    ctx.beginPath();
+    ctx.moveTo(pos, 0);
+    ctx.lineTo(pos, sizePx);
+    ctx.moveTo(0, pos);
+    ctx.lineTo(sizePx, pos);
+    ctx.stroke();
+
+    // Top X label
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+    ctx.fillRect(pos - 16, 2, 32, 16);
+    ctx.fillStyle = '#1d4ed8';
+    ctx.textAlign = 'center';
+    ctx.fillText(String(v), pos, 10);
+
+    // Left Y label
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+    ctx.fillRect(2, pos - 8, 32, 16);
+    ctx.fillStyle = '#1d4ed8';
+    ctx.fillText(String(v), 18, pos);
+    ctx.setLineDash([4, 4]);
+  }
+  ctx.restore();
+
+  let dataUrl;
+  try {
+    dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+  } catch {
+    return null;
+  }
+  return {
+    base64: dataUrl.split(',')[1],
+    mimeType: 'image/jpeg',
+    meta: { topLeftTileX, topLeftTileY, spanTiles, zoom },
+  };
+}
+
+function buildVisualGroundPrompt(hasCrop, info) {
+  const planDesc = hasCrop
+    ? 'BILLEDE 1 er hele skilteplanen og BILLEDE 2 er et skarpt nærbillede af spærringen.'
+    : 'BILLEDE 1 er skilteplanen.';
+  const hintParts = [];
+  if (info?.closedStreet) hintParts.push(`Foreløbig vej: ${info.closedStreet}`);
+  if (info?.closedDescription) hintParts.push(`Foreløbig beskrivelse: ${info.closedDescription}`);
+  const hintLine = hintParts.length ? `\nKontekst fra trin 1: ${hintParts.join(' | ')}` : '';
+  return `Du sammenligner to kort over det SAMME område i Danmark:
+- ${planDesc}
+- DET SIDSTE BILLEDE er OpenStreetMap-kortet over samme område med et blåt koordinatgitter, hvor X går fra 0 (venstre) til 1000 (højre) og Y går fra 0 (top) til 1000 (bund).
+
+OPGAVE:
+1. Tjek først om skilteplanen og OpenStreetMap-kortet viser det samme område (sæt "mapMatches": false hvis de ikke matcher).
+2. Find HVER ENESTE fysiske spærring på skilteplanen: rød/hvide O45-spærrebomme, røde afspærringsstreger hen over en vej, eller rundt sort/hvidt vejarbejder-ikon (på NT-kort sidder spærringen på den mørkegrå busrute-streg, IKKE på den røde stiplede omkørsel!).
+   - IGNORÉR blå L11/L12 "blind vej"-skilte og gule/grønne/røde stiplede omkørsler — de markerer IKKE den fysiske spærring!
+3. Match hver O45-bom / spærring visuelt over på det PRÆCISE punkt på OpenStreetMap-kortet (ved at sammenligne vejgeometri, rundkørsler, sideveje, kirker, søer, tankstationer og gadenavne) og aflæs nøjagtige koordinater (x, y i 0..1000) ud fra de blå gitterlinjer (100..900).
+4. Angiv alle fysisk SPÆRREDE vejstrækninger i "closedSegments":
+   - Hvis O45-bomme spærrer en sammenhængende hovedstrækning (fx langs en hovedvej gennem en by eller mellem to kryds), sæt hovedstrækningen som segment 1 med [x, y]-punkter langs kørebanen fra den ene yderste O45-bom til den anden.
+   - Hvis en ekstra O45-bom står et lille stykke inde på en sidevej/stikvej ind til den spærrede hovedstrækning (fx i starten af en sidevej fra en rundkørsel), tilføj kun den KORTE spærrede sidegren som et separat segment (fra krydset på hovedvejen ud til selve den O45-bom — ALDRIG videre ned til et blåt L11-skilt!).
+   - VIGTIGT OM ÅBNE HOVEDVEJE: Hvis en O45-bom står på en sidevej lige FØR en åben hovedvej (fx på Rimmensgade før Rådhus Allé, på Thomas Morilds Vej før Idræts Allé, eller på L.P. Houmøllers Vej før Gærumvej), så sæt punktet inde på selve sidevejen (~10-15 m før hovedvejen), IKKE ude i selve den åbne hovedvej! Hvis 2 O45-bomme står i vinkel og spærrer selve krydset, må segmentet gå helt ind i krydset.${hintLine}
+
+Svar KUN med ren JSON:
+{
+  "mapMatches": true,
+  "o45Markers": [{"label": "præcist vejnavn/kryds aflæst fra OpenStreetMap-kortet", "x": 500, "y": 500}],
+  "closedSegments": [{"road": "vejnavn(e) fra OpenStreetMap-kortet", "points": [[x1, y1], [x2, y2]]}],
+  "notes": "kort forklaring af det visuelle match"
+}`;
+}
+
+async function callGeminiVisualGround(apiKey, osmGrid, info, onProgress) {
+  const prompt = buildVisualGroundPrompt(Boolean(state.cropBase64), info);
+  if (state.hasServerApi) {
+    const resp = await fetch('/api/ground-plan', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(apiKey ? { 'x-gemini-key': apiKey } : {}),
+      },
+      body: JSON.stringify({
+        imageBase64: state.imageBase64,
+        mimeType: state.imageMime,
+        cropBase64: state.cropBase64,
+        cropMime: state.cropMime,
+        osmBase64: osmGrid.base64,
+        osmMime: osmGrid.mimeType,
+        prompt,
+      }),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  }
+
+  const parts = [
+    { text: prompt },
+    { inline_data: { mime_type: state.imageMime, data: state.imageBase64 } },
+  ];
+  if (state.cropBase64) {
+    parts.push({ inline_data: { mime_type: state.cropMime || 'image/jpeg', data: state.cropBase64 } });
+  }
+  parts.push({ inline_data: { mime_type: osmGrid.mimeType, data: osmGrid.base64 } });
+
+  const bodyStr = JSON.stringify({
+    contents: [{ parts }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
+  });
+
+  const models = await listGeminiFlashModels(apiKey);
+  for (const model of models.slice(0, 4)) {
+    if (onProgress) onProgress(`🗺️ Finjusterer spærring mod OpenStreetMap (${model})...`);
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 25000);
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyStr, signal: controller.signal }
+      );
+      clearTimeout(timer);
+      if (resp.ok) {
+        const data = await resp.json();
+        return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+      }
+      if (![404, 429, 500, 503].includes(resp.status)) return null;
+    } catch {}
+  }
+  return null;
+}
+
+async function snapPointNearestRoadOSRM(pt) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch(
+      `https://router.project-osrm.org/nearest/v1/driving/${pt.lon.toFixed(6)},${pt.lat.toFixed(6)}?number=1`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+    if (!res.ok) return [pt.lat, pt.lon];
+    const data = await res.json();
+    const wp = data.waypoints?.[0];
+    if (wp && wp.distance <= 35 && Array.isArray(wp.location)) {
+      return [Number(wp.location[1].toFixed(6)), Number(wp.location[0].toFixed(6))];
+    }
+  } catch {}
+  return [pt.lat, pt.lon];
+}
+
+async function snapPass2Segment(latLngPts) {
+  if (latLngPts.length < 2) return null;
+  const pStart = latLngPts[0];
+  const pEnd = latLngPts[latLngPts.length - 1];
+  const directDist = distMeters(pStart, pEnd);
+  if (directDist < 8 || directDist > 4500) return null;
+
+  // Use OSRM route between endpoints (or through waypoints) if it closely matches the drawn path
+  const osrmPts = await snapClosureLineToRoad(latLngPts, 4500);
+  const osrmLen = polyLengthM(osrmPts, pStart.lat);
+  if (osrmPts.length >= 2 && osrmLen <= Math.max(directDist * 1.65, directDist + 90)) {
+    return osrmPts;
+  }
+  // Fallback for very short or one-way stub streets: snap each vertex directly to nearest road centerline
+  const snappedVerts = await Promise.all(latLngPts.map(snapPointNearestRoadOSRM));
+  return snappedVerts.length >= 2 ? snappedVerts : null;
+}
+
+async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
+  const zoom = pickOsmGridZoom();
+  if (!zoom) return null;
+
+  // Compute center of Pass 1 closure (or marker center)
+  let centerLat = state.lat;
+  let centerLon = state.lon;
+  if (state.closurePts.length >= 2) {
+    const bounds = L.latLngBounds(state.closurePts);
+    const c = bounds.getCenter();
+    centerLat = c.lat;
+    centerLon = c.lng;
+  }
+
+  const osmGrid = await buildOsmGridReference(centerLat, centerLon, zoom);
+  if (!osmGrid) return null;
+
+  const ground = await callGeminiVisualGround(localKey, osmGrid, info, onProgress);
+  if (!ground || ground.mapMatches !== true || !Array.isArray(ground.closedSegments) || !ground.closedSegments.length) {
+    return null;
+  }
+
+  const validSegments = [];
+  for (const seg of ground.closedSegments.slice(0, 5)) {
+    const rawPts = Array.isArray(seg?.points) ? seg.points : [];
+    const latLngPts = [];
+    for (const pair of rawPts) {
+      const x = Number(Array.isArray(pair) ? pair[0] : pair?.x);
+      const y = Number(Array.isArray(pair) ? pair[1] : pair?.y);
+      if (Number.isFinite(x) && Number.isFinite(y) && x >= 5 && x <= 995 && y >= 5 && y <= 995) {
+        latLngPts.push(gridXYToLatLon(x, y, osmGrid.meta));
+      }
+    }
+    if (latLngPts.length < 2) continue;
+    const snapped = await snapPass2Segment(latLngPts);
+    if (snapped && snapped.length >= 2) {
+      const segLen = polyLengthM(snapped, snapped[0][0]);
+      if (segLen >= 8 && segLen <= 4500) {
+        validSegments.push({ pts: snapped, len: segLen, road: String(seg.road || '').trim() });
+      }
+    }
+  }
+
+  if (!validSegments.length) return null;
+  validSegments.sort((a, b) => b.len - a.len);
+
+  state.closurePts = validSegments[0].pts;
+  state.extraClosureSegments = validSegments.slice(1).map((s) => s.pts);
+
+  const allPts = validSegments.flatMap((s) => s.pts);
+  const bounds = L.latLngBounds(allPts);
+  const center = bounds.getCenter();
+  setCenter(center.lat, center.lng, false);
+  redrawUserLines();
+  map.fitBounds(bounds, { padding: [55, 55], maxZoom: 17 });
+
+  // Update AI info labels with verified OSM road names when provided
+  if (Array.isArray(ground.o45Markers) && ground.o45Markers.length) {
+    const verifiedLabels = ground.o45Markers
+      .map((m) => String(m?.label || '').trim())
+      .filter(Boolean);
+    if (verifiedLabels.length) info.closureLocations = verifiedLabels;
+  }
+  const roadNames = [...new Set(validSegments.map((s) => s.road).filter(Boolean))];
+  if (roadNames.length) info.closedStreet = roadNames.join(' + ');
+
+  const markerCount = Array.isArray(ground.o45Markers) ? ground.o45Markers.length : 0;
+  return validSegments.length > 1
+    ? `OSM-kortmatch (${validSegments.length} spærrede strækninger${markerCount ? `, ${markerCount} O45-skilte` : ''})`
+    : `OSM-kortmatch (verificeret direkte på kort${markerCount ? `, ${markerCount} O45-skilte` : ''})`;
+}
+
 // Drag & drop events
 const dropzone = $('dropzone');
 dropzone.addEventListener('click', (e) => {
@@ -1788,6 +2194,10 @@ $('btn-clear-file').addEventListener('click', (e) => {
   state.cropBase64 = null;
   state.cropMime = null;
   state.pdfCoords = null;
+  state.closurePts = [];
+  state.extraClosureSegments = [];
+  state.detourPts = [];
+  redrawUserLines();
 });
 
 // High-res Zoom/Crop modal for accurate sign & arrow reading
@@ -2081,7 +2491,7 @@ async function callHafasBatched(reqs, batchSize = 30) {
   return allRes;
 }
 
-async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegments }) {
+async function checkRoutesDirect({ lat, lon, radius, closedSegment, extraClosedSegments = [], detourSegments }) {
   const locData = await callHafasDirect([
     {
       meth: 'LocGeoPos',
@@ -2127,13 +2537,19 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
     ? await callHafasDirect(entries.map((r, i) => ({ meth: 'JourneyDetails', req: { jid: r.sampleJid, getPolyline: true }, id: String(i) })))
     : { svcResL: [] };
 
-  const hasClosureLine = closedSegment.length >= 2;
-  const closureLen = hasClosureLine ? polyLengthM(closedSegment, lat) : 0;
-  const trimInset = closureLen >= 35 ? 10 : closureLen >= 30 ? 6 : 0;
-  const coreClosure =
-    trimInset > 0
-      ? trimPolyEnd(trimPolyEnd(closedSegment, trimInset, false, lat), trimInset, true, lat)
-      : closedSegment;
+  const allClosurePolys = [
+    ...(closedSegment.length >= 2 ? [closedSegment] : []),
+    ...(Array.isArray(extraClosedSegments) ? extraClosedSegments.filter((s) => Array.isArray(s) && s.length >= 2) : []),
+  ];
+  const hasClosureLine = allClosurePolys.length > 0;
+  const preparedClosures = hasClosureLine
+    ? allClosurePolys.map((seg) => {
+        const len = polyLengthM(seg, lat);
+        const inset = len >= 35 ? 10 : len >= 30 ? 6 : 0;
+        const core = inset > 0 ? trimPolyEnd(trimPolyEnd(seg, inset, false, lat), inset, true, lat) : seg;
+        return { full: seg, core };
+      })
+    : [{ full: closedSegment, core: closedSegment }];
 
   const routes = await Promise.all(
     (jnyData.svcResL || []).map(async (res, i) => {
@@ -2145,8 +2561,8 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, detourSegmen
       const snappedNear = isSparsePoly(nearPoly, lat) ? await snapPolyToRoads(nearPoly) : nearPoly;
       const localPoly = snappedNear.filter(([lt, ln]) => Math.hypot(...toMetersXY(lt - lat, ln - lon, lat)) < 4200);
       const polyForCheck = snappedNear.length ? snappedNear : fullPoly;
-      const minDistClosure = minDistToTarget(polyForCheck, closedSegment, lat);
-      const minDistCore = trimInset > 0 ? minDistToTarget(polyForCheck, coreClosure, lat) : minDistClosure;
+      const minDistClosure = Math.min(...preparedClosures.map((c) => minDistToTarget(polyForCheck, c.full, lat)));
+      const minDistCore = Math.min(...preparedClosures.map((c) => minDistToTarget(polyForCheck, c.core, lat)));
       const minDistDetour = detourSegments.length ? minDistToTarget(polyForCheck, detourSegments[0], lat) : null;
       const isDirect = hasClosureLine ? minDistCore <= 18 : minDistClosure <= 25;
       const impact = isDirect ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
@@ -2179,6 +2595,7 @@ $('btn-check').addEventListener('click', async () => {
       lon: state.lon,
       radius: Number($('radius-select')?.value) || 2500,
       closedSegment: state.closurePts,
+      extraClosedSegments: state.extraClosureSegments,
       detourSegments: state.detourPts.length ? [state.detourPts] : [],
     };
 

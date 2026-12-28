@@ -213,7 +213,7 @@ async function callHafasBatched(reqs, batchSize = 30) {
   return allRes;
 }
 
-async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detourSegments = [], dates }) {
+async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], extraClosedSegments = [], detourSegments = [], dates }) {
   const locData = await callHafasGate([
     {
       meth: 'LocGeoPos',
@@ -325,12 +325,19 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detour
     return fromEnd ? pts.reverse() : pts;
   };
 
-  const closurePoly = closedSegment.length ? closedSegment : [[lat, lon]];
-  const hasClosureLine = closedSegment.length >= 2;
-  const closureLen = hasClosureLine ? polyLenM(closedSegment) : 0;
-  const trimInset = closureLen >= 35 ? 10 : closureLen >= 30 ? 6 : 0;
-  const coreClosurePoly =
-    trimInset > 0 ? trimEnd(trimEnd(closurePoly, trimInset, false), trimInset, true) : closurePoly;
+  const allClosurePolys = [
+    ...(closedSegment.length >= 2 ? [closedSegment] : []),
+    ...(Array.isArray(extraClosedSegments) ? extraClosedSegments.filter((s) => Array.isArray(s) && s.length >= 2) : []),
+  ];
+  const hasClosureLine = allClosurePolys.length > 0;
+  const preparedClosures = hasClosureLine
+    ? allClosurePolys.map((seg) => {
+        const len = polyLenM(seg);
+        const inset = len >= 35 ? 10 : len >= 30 ? 6 : 0;
+        const core = inset > 0 ? trimEnd(trimEnd(seg, inset, false), inset, true) : seg;
+        return { full: seg, core };
+      })
+    : [{ full: closedSegment.length ? closedSegment : [[lat, lon]], core: closedSegment.length ? closedSegment : [[lat, lon]] }];
   const results = [];
 
   (jnyData.svcResL || []).forEach((res, i) => {
@@ -346,9 +353,8 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], detour
       return Math.hypot(dx, dy) < 4000;
     });
 
-    const minDistClosure = Math.round(minDistBetweenPolylines(fullPoly, closurePoly, lat));
-    const minDistCore =
-      trimInset > 0 ? Math.round(minDistBetweenPolylines(fullPoly, coreClosurePoly, lat)) : minDistClosure;
+    const minDistClosure = Math.round(Math.min(...preparedClosures.map((c) => minDistBetweenPolylines(fullPoly, c.full, lat))));
+    const minDistCore = Math.round(Math.min(...preparedClosures.map((c) => minDistBetweenPolylines(fullPoly, c.core, lat))));
     let minDistDetour = Infinity;
     for (const det of detourSegments) {
       const d = minDistBetweenPolylines(fullPoly, det, lat);
@@ -523,6 +529,36 @@ const server = http.createServer(async (req, res) => {
       const apiKey = req.headers['x-gemini-key'] || '';
       const result = await analyzePlanWithGemini({ ...body, apiKey });
       return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/ground-plan') {
+    try {
+      const body = await readJsonBody(req);
+      const key = (req.headers['x-gemini-key'] || process.env.GEMINI_API_KEY || '').trim();
+      if (!key) return sendJson(res, 400, { error: 'Ingen Gemini API-nøgle angivet.' });
+      const parts = [
+        { text: body.prompt || '' },
+        { inline_data: { mime_type: body.mimeType || 'image/png', data: body.imageBase64 } },
+      ];
+      if (body.cropBase64) {
+        parts.push({ inline_data: { mime_type: body.cropMime || 'image/jpeg', data: body.cropBase64 } });
+      }
+      parts.push({ inline_data: { mime_type: body.osmMime || 'image/jpeg', data: body.osmBase64 } });
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.1 } }),
+          signal: AbortSignal.timeout(30_000),
+        }
+      );
+      if (!resp.ok) return sendJson(res, resp.status, { error: await resp.text() });
+      const data = await resp.json();
+      return sendJson(res, 200, JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '{}'));
     } catch (err) {
       return sendJson(res, 500, { error: err.message });
     }
