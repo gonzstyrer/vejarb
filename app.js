@@ -2198,8 +2198,63 @@ async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta, preferredS
       return Boolean(nn && preferredNorms.some((p) => nn === p || nn.includes(p) || p.includes(nn)));
     });
 
+  // Group connected junction=roundabout ways into one clean roundabout junction each
+  const roundaboutWays = ways.filter((w) => w.tags?.junction === 'roundabout');
+  const roundaboutNodeIds = new Set();
+  const rbVisited = new Set();
   const rawJunctions = [];
+
+  for (let i = 0; i < roundaboutWays.length; i++) {
+    if (rbVisited.has(i)) continue;
+    const compNodes = new Set();
+    const queue = [i];
+    rbVisited.add(i);
+    while (queue.length) {
+      const idx = queue.shift();
+      for (const nid of roundaboutWays[idx].nodes || []) {
+        compNodes.add(nid);
+        roundaboutNodeIds.add(nid);
+      }
+      for (let j = 0; j < roundaboutWays.length; j++) {
+        if (rbVisited.has(j)) continue;
+        if ((roundaboutWays[j].nodes || []).some((nid) => compNodes.has(nid))) {
+          rbVisited.add(j);
+          queue.push(j);
+        }
+      }
+    }
+    const coords = [];
+    const rbNames = new Set();
+    for (const nid of compNodes) {
+      const rec = nodeMap.get(nid);
+      if (!rec) continue;
+      coords.push(rec);
+      rec.names.forEach((n) => rbNames.add(n));
+    }
+    if (!coords.length) continue;
+    const cLat = coords.reduce((s, p) => s + p.lat, 0) / coords.length;
+    const cLon = coords.reduce((s, p) => s + p.lon, 0) / coords.length;
+    const [x, y] = latLonToGridXY(cLat, cLon, meta);
+    if (x >= 35 && x <= 965 && y >= 35 && y <= 965) {
+      const names = [...rbNames];
+      const rbRadius = Math.max(8, ...coords.map((p) => distMeters({ lat: cLat, lon: cLon }, p)));
+      rawJunctions.push({
+        lat: cLat,
+        lon: cLon,
+        x,
+        y,
+        names,
+        deg: Math.max(4, names.length * 2),
+        isRoundabout: true,
+        roundaboutRadius: Math.round(rbRadius),
+        preferred: matchesPreferred(names) ? 1 : 0,
+        centerDist: distMeters({ lat: centerLat, lon: centerLon }, { lat: cLat, lon: cLon }),
+      });
+    }
+  }
+
   for (const rec of nodeMap.values()) {
+    if (roundaboutNodeIds.has(rec.nid)) continue;
     if (rec.names.size >= 2 || rec.deg >= 3) {
       const [x, y] = latLonToGridXY(rec.lat, rec.lon, meta);
       if (x >= 35 && x <= 965 && y >= 35 && y <= 965) {
@@ -2211,6 +2266,8 @@ async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta, preferredS
           y,
           names,
           deg: rec.deg,
+          isRoundabout: false,
+          roundaboutRadius: 0,
           preferred: matchesPreferred(names) ? 1 : 0,
           centerDist: distMeters({ lat: centerLat, lon: centerLon }, rec),
         });
@@ -2220,15 +2277,21 @@ async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta, preferredS
   rawJunctions.sort(
     (a, b) =>
       b.preferred - a.preferred ||
+      (b.isRoundabout ? 1 : 0) - (a.isRoundabout ? 1 : 0) ||
       b.names.length - a.names.length ||
       b.deg - a.deg ||
       a.centerDist - b.centerDist
   );
 
-  const mergeDistM = meta.zoom <= 16 ? 22 : 16;
+  // Keep merge distance tight (11 m) so nearby distinct cross-streets (e.g. Kattedamsvej vs Urmagerensvej 17.8 m apart)
+  // never overwrite each other; roundabouts are already merged into one center node above.
+  const mergeDistM = 11;
   const junctions = [];
   for (const j of rawJunctions) {
-    const existing = junctions.find((k) => distMeters(k, j) < mergeDistM);
+    const existing = junctions.find((k) => {
+      const limit = k.isRoundabout || j.isRoundabout ? Math.max(18, (k.roundaboutRadius || j.roundaboutRadius || 10) + 6) : mergeDistM;
+      return distMeters(k, j) < limit;
+    });
     if (existing) {
       j.names.forEach((n) => {
         if (!existing.names.includes(n)) existing.names.push(n);
@@ -2241,6 +2304,8 @@ async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta, preferredS
         x: Number(j.x.toFixed(1)),
         y: Number(j.y.toFixed(1)),
         names: j.names,
+        isRoundabout: Boolean(j.isRoundabout),
+        roundaboutRadius: j.roundaboutRadius || 0,
       });
     }
   }
@@ -2394,7 +2459,7 @@ function buildVisualGroundPrompt(hasCrop, info, junctions = []) {
   const hintLine = hintParts.length ? `\nKontekst fra trin 1: ${hintParts.join(' | ')}` : '';
   const junctionBlock = junctions.length
     ? `\nNUMMEREREDE VEJKRYDS PÅ OPENSTREETMAP-KORTET (mørkeblå nummererede cirkler):\n${junctions
-        .map((j) => `#${j.id}: ${j.names.join(' & ') || 'Vejkryds'}`)
+        .map((j) => `#${j.id}: ${j.names.join(' & ') || 'Vejkryds'}${j.isRoundabout ? ' (rundkørsel)' : ''}`)
         .join('\n')}\n`
     : '';
   return `Du sammenligner to kort over det SAMME område i Danmark:
@@ -2414,9 +2479,9 @@ OPGAVE:
      * Hvis en O45-bom står MIDT PÅ VEJEN mellem to kryds (fx på en etape ud for et bestemt husnummer som nr. 20 eller nr. 32/36, langt fra nærmeste kryds), SKAL den ende have "startNode": null (eller "endNode": null), og dens præcise [x, y] aflæst fra husnumrene på OpenStreetMap-kortet SKAL stå i "points" (stræk ALDRIG stregen helt ud til et kryds hvor der kun er L11 blind vej!).
      * Når en ende ER ved et kryds (#): sæt "startOpen": true (eller "endOpen": true) hvis selve krydset er ÅBENT for trafik/omkørsel (fx O45-bom lige før en åben hovedvej eller krydsende vej); sæt false hvis selve krydset er fysisk spærret.
    - KORT SIDEGREN / SIDEVEJ TIL SPÆRRET HOVEDGADE:
-     * Hvis en O45-bom står ved et kryds et stykke inde ad en sidevej (fx på Viaduktvej ved Postvænget, vest for den spærrede hovedgade Østergade), skal hele sidevejsstykket forbindes SAMMENHÆNGENDE IND MOD den spærrede hovedgade (sæt "startNode" til sidevejskrydset og "endNode" til krydset på hovedgaden, med "startOpen": true hvis det ydre sidevejskryds er åbent for omkørsel) — peg ALDRIG stregen ud i den åbne retning væk fra hovedgaden!
-     * Hvis en O45-bom står blot 15-40 m inde på en sidevej lige ved hovedgadekrydset (fx Kammervej NORD for et kryds, eller starten af Søndergade SYDØST for en rundkørsel): sæt "startNode" til kryds-ID'et, lad "endNode" være null, udfyld det PRÆCISE "roadName" fra OpenStreetMap-kortet (forveksl fx ALDRIG en nordgående sidevej som Kammervej med en sydgående som Kirkestræde!), angiv kompasretning "direction" ("north"|"south"|"east"|"west"|"northeast"|"northwest"|"southeast"|"southwest"), "metersFromNode" (ca. afstand i meter fra krydset ud til O45-bommen, fx 20-40) samt "points": [[x_kryds, y_kryds], [x_o45, y_o45]].
-     * Sæt "startOpen": true hvis selve hovedvejskrydset ved startNode er åbent (fx O45 på en sidevej før en åben hovedvej som Thomas Morilds Vej før Idræts Allé); sæt "startOpen": false hvis hovedvejen ved startNode også er spærret.${hintLine}
+     * Hvis en O45-bom står ved et kryds et stykke inde ad en sidevej (fx på Viaduktvej ved Postvænget, vest for den spærrede hovedgade Østergade), skal hele sidevejsstykket forbindes SAMMENHÆNGENDE IND MOD den spærrede hovedgade (sæt "startNode" til sidevejskrydset med "startOpen": true hvis det ydre sidevejskryds er åbent, og "endNode" til krydset på hovedgaden med "endOpen": false fordi hovedgadekrydset ER spærret!) — peg ALDRIG stregen ud i den åbne retning væk fra hovedgaden!
+     * Sæt ALDRIG en spærret hovedgade op i 2 adskilte stykker omkring en spærret rundkørsel midt på hovedgaden — lad hovedgaden være ÉT samlet segment fra dens nord-/vest-ende til dens syd-/øst-ende lige gennem den spærrede rundkørsel!
+     * Hvis en O45-bom blot står lige ved selve udmundingen (0-12 m) af en åben sidevej ind mod en allerede spærret hovedgade/rundkørsel (fx på Torveallé lige ved rundkørslen, hvor busstoppet og resten af Torveallé er åbent), skal du IKKE tegne en lang 30-40 m arm ud ad den åbne sidevej! Tilføj kun en kort sidegren når O45-bommen faktisk står 15-40 m inde på sidevejen (fx Kammervej NORD for et kryds): sæt "startNode" til kryds-ID'et, "endNode": null, eksakt "roadName", "direction", "metersFromNode" og "points". Sæt "startOpen": false når hovedvejen/krydset ved startNode også er spærret, og "startOpen": true kun når hovedvejen ved startNode er åben.${hintLine}
 
 Svar KUN med ren JSON:
 {
@@ -2667,26 +2732,41 @@ async function routeClosurePair(pA, pB, ways = [], preferredRoadName = '') {
   return fwd;
 }
 
-async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
+async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = [], sharedNodeIds = new Set()) {
   const junctions = osmGrid.junctions || [];
   const ways = osmGrid.ways || [];
   const byId = new Map(junctions.map((j) => [j.id, j]));
   const segRoadHint = String(seg?.roadName || seg?.road || '').trim();
 
-  const markerLabels = (Array.isArray(o45Markers) ? o45Markers : [])
-    .map((m) => String(m?.label || '').toLowerCase())
-    .filter(Boolean);
+  // Local, precise check: only infer "open intersection" from an o45Marker label when that marker
+  // is actually within 50 m of this node AND the preposition ("før", "vest for", etc.) directly precedes one of node.names.
+  // Never force an internal/shared junction between two closed segments to be trimmed open.
+  const parsedMarkers = (Array.isArray(o45Markers) ? o45Markers : [])
+    .map((m) => {
+      const label = String(m?.label || '').toLowerCase();
+      const x = Number(m?.x);
+      const y = Number(m?.y);
+      const pt = Number.isFinite(x) && Number.isFinite(y) && x >= 5 && x <= 995 && y >= 5 && y <= 995
+        ? gridXYToLatLon(x, y, osmGrid.meta)
+        : null;
+      return { label, pt };
+    })
+    .filter((m) => m.label);
+
   const labelSaysSideOfNode = (node) => {
-    if (!node?.names?.length || !markerLabels.length) return false;
+    if (!node?.names?.length || !parsedMarkers.length) return false;
+    if (sharedNodeIds.has(node.id)) return false;
     return node.names.some((name) => {
-      const low = name.toLowerCase();
-      return markerLabels.some(
-        (lbl) =>
-          lbl.includes(low) &&
-          /(?:\b(?:før|vest\s+for|øst\s+for|nord\s+for|syd\s+for|efter)\s+)/i.test(lbl)
-      );
+      const escaped = name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(?:\\b(?:før|vest\\s+for|øst\\s+for|nord\\s+for|syd\\s+for|efter)\\s+)${escaped}`, 'i');
+      return parsedMarkers.some((m) => {
+        if (m.pt && distMeters(m.pt, node) > 55) return false;
+        return re.test(m.label);
+      });
     });
   };
+  const openInsetForNode = (node) =>
+    node?.isRoundabout ? Math.max(16, Math.round((node.roundaboutRadius || 10) + 8)) : 14;
 
   const rawPts = Array.isArray(seg?.points) ? seg.points : [];
   const latLngPts = [];
@@ -2749,11 +2829,11 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
             }
           }
         }
-        // Guarantee open intersection clearance (>= 14 m inset) when marked open or described as before/side of junction
-        const isStartOpen = Boolean(seg.startOpen) || labelSaysSideOfNode(startNode);
-        const isEndOpen = Boolean(seg.endOpen) || labelSaysSideOfNode(endNode);
-        if (isStartOpen && totalLen > 32) dStart = Math.max(dStart, 14);
-        if (isEndOpen && totalLen > 32) dEnd = Math.min(dEnd, totalLen - 14);
+        // Guarantee open intersection clearance when marked open or locally described as before/side of outer junction
+        const isStartOpen = !sharedNodeIds.has(startNode.id) && (Boolean(seg.startOpen) || labelSaysSideOfNode(startNode));
+        const isEndOpen = !sharedNodeIds.has(endNode.id) && (Boolean(seg.endOpen) || labelSaysSideOfNode(endNode));
+        if (isStartOpen && totalLen > 32) dStart = Math.max(dStart, openInsetForNode(startNode));
+        if (isEndOpen && totalLen > 32) dEnd = Math.min(dEnd, totalLen - openInsetForNode(endNode));
         if (dEnd - dStart >= 10) {
           return slicePolyByDistance(routePts, dStart, dEnd, refLat);
         }
@@ -2764,7 +2844,9 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
   // Case A2: One end at a numbered junction + other end mid-block (e.g. Blåsigvej mid-block -> #14 Holmegårdsvej)
   if ((startNode && !endNode && !seg.direction && latLngPts.length >= 2) || (!startNode && endNode && latLngPts.length >= 2)) {
     const anchorNode = startNode || endNode;
-    const anchorOpen = Boolean(startNode ? seg.startOpen : seg.endOpen) || labelSaysSideOfNode(anchorNode);
+    const anchorOpen =
+      !sharedNodeIds.has(anchorNode.id) &&
+      (Boolean(startNode ? seg.startOpen : seg.endOpen) || labelSaysSideOfNode(anchorNode));
     const pFirst = latLngPts[0];
     const pLast = latLngPts[latLngPts.length - 1];
     const midPt = distMeters(pFirst, anchorNode) >= distMeters(pLast, anchorNode) ? pFirst : pLast;
@@ -2773,7 +2855,7 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
       if (routePts.length >= 2) {
         const refLat = routePts[0][0];
         const totalLen = polyLengthM(routePts, refLat);
-        const endTrim = anchorOpen && totalLen > 32 ? 14 : 0;
+        const endTrim = anchorOpen && totalLen > 32 ? openInsetForNode(anchorNode) : 0;
         if (totalLen - endTrim >= 10) {
           return slicePolyByDistance(routePts, 0, totalLen - endTrim, refLat);
         }
@@ -2785,14 +2867,15 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
   if (startNode && !endNode && ways.length) {
     const endHintPt = latLngPts.length >= 2 ? latLngPts[latLngPts.length - 1] : null;
     const hintDist = endHintPt ? distMeters(startNode, endHintPt) : null;
-    const targetM = Number(seg.metersFromNode) || (hintDist && hintDist >= 12 && hintDist <= 85 ? hintDist : 30);
+    const targetM = Number(seg.metersFromNode) || (hintDist && hintDist >= 12 && hintDist <= 85 ? hintDist : 28);
+    const branchStartOpen = !sharedNodeIds.has(startNode.id) && Boolean(seg.startOpen);
     const branchPts = traceBranchOnOsmWays(
       startNode,
       segRoadHint,
       compassToVec(seg.direction),
       endHintPt,
       targetM,
-      Boolean(seg.startOpen),
+      branchStartOpen,
       ways
     );
     if (branchPts && branchPts.length >= 2) return branchPts;
@@ -2924,6 +3007,122 @@ async function snapPass2Segment(latLngPts, ways = [], preferredRoadName = '') {
   return snappedVerts.length >= 2 ? snappedVerts : null;
 }
 
+function healClosureSegments(validSegments, ways = []) {
+  if (!Array.isArray(validSegments) || validSegments.length < 2) return validSegments;
+  let segs = validSegments.map((s) => ({ ...s, pts: [...s.pts] }));
+
+  // 1. Merge split segments on the same road separated by a short gap (e.g. <= 55 m across a roundabout)
+  const shareRoadName = (rA, rB) => {
+    const split = (s) =>
+      String(s || '')
+        .split(/[/+,&]|\bog\b/i)
+        .map(normStreetName)
+        .filter((x) => x.length >= 3);
+    const a = split(rA);
+    const b = split(rB);
+    return a.some((x) => b.some((y) => x === y || x.includes(y) || y.includes(x)));
+  };
+
+  let mergedAny = true;
+  while (mergedAny) {
+    mergedAny = false;
+    for (let i = 0; i < segs.length && !mergedAny; i++) {
+      for (let j = i + 1; j < segs.length && !mergedAny; j++) {
+        if (!shareRoadName(segs[i].road, segs[j].road)) continue;
+        const pA = segs[i].pts;
+        const pB = segs[j].pts;
+        const pairs = [
+          { aEnd: pA[pA.length - 1], bEnd: pB[0], revA: false, revB: false },
+          { aEnd: pA[pA.length - 1], bEnd: pB[pB.length - 1], revA: false, revB: true },
+          { aEnd: pA[0], bEnd: pB[0], revA: true, revB: false },
+          { aEnd: pA[0], bEnd: pB[pB.length - 1], revA: true, revB: true },
+        ];
+        pairs.sort(
+          (u, v) =>
+            distMeters({ lat: u.aEnd[0], lon: u.aEnd[1] }, { lat: u.bEnd[0], lon: u.bEnd[1] }) -
+            distMeters({ lat: v.aEnd[0], lon: v.aEnd[1] }, { lat: v.bEnd[0], lon: v.bEnd[1] })
+        );
+        const best = pairs[0];
+        const gapM = distMeters({ lat: best.aEnd[0], lon: best.aEnd[1] }, { lat: best.bEnd[0], lon: best.bEnd[1] });
+        if (gapM > 1 && gapM <= 65) {
+          const bridge = routeBetweenPtsOnOsmWays(
+            { lat: best.aEnd[0], lon: best.aEnd[1] },
+            { lat: best.bEnd[0], lon: best.bEnd[1] },
+            ways,
+            segs[i].road
+          );
+          const partA = best.revA ? [...pA].reverse() : pA;
+          const partB = best.revB ? [...pB].reverse() : pB;
+          const combined = bridge && bridge.length >= 2
+            ? [...partA, ...bridge.slice(1, -1), ...partB]
+            : [...partA, ...partB];
+          segs[i] = {
+            pts: combined,
+            len: polyLengthM(combined, combined[0][0]),
+            road: segs[i].road || segs[j].road,
+          };
+          segs.splice(j, 1);
+          mergedAny = true;
+        }
+      }
+    }
+  }
+
+  // 2. Connect side-street endpoints that stop 2..28 m short of another closed segment while pointing directly toward it
+  segs.sort((a, b) => b.len - a.len);
+  const cosRef = Math.cos((segs[0].pts[0][0] * Math.PI) / 180);
+  for (let i = 1; i < segs.length; i++) {
+    const pts = segs[i].pts;
+    if (pts.length < 2) continue;
+    const tryBridgeEnd = (atStart) => {
+      const endPt = atStart ? pts[0] : pts[pts.length - 1];
+      const prevPt = atStart ? pts[1] : pts[pts.length - 2];
+      const dirX = (endPt[1] - prevPt[1]) * cosRef;
+      const dirY = endPt[0] - prevPt[0];
+      const dirLen = Math.hypot(dirX, dirY);
+      if (dirLen < 1e-7) return;
+      let bestTarget = null;
+      let bestDist = Infinity;
+      for (let k = 0; k < segs.length; k++) {
+        if (k === i) continue;
+        for (const tp of segs[k].pts) {
+          const d = distMeters({ lat: endPt[0], lon: endPt[1] }, { lat: tp[0], lon: tp[1] });
+          if (d < bestDist) {
+            bestDist = d;
+            bestTarget = tp;
+          }
+        }
+      }
+      if (!bestTarget || bestDist <= 1.5 || bestDist > 28) return;
+      const toX = (bestTarget[1] - endPt[1]) * cosRef;
+      const toY = bestTarget[0] - endPt[0];
+      const toLen = Math.hypot(toX, toY);
+      if (toLen < 1e-7) return;
+      const dot = (dirX * toX + dirY * toY) / (dirLen * toLen);
+      if (dot > 0.35) {
+        const bridge = routeBetweenPtsOnOsmWays(
+          { lat: endPt[0], lon: endPt[1] },
+          { lat: bestTarget[0], lon: bestTarget[1] },
+          ways,
+          segs[i].road
+        );
+        if (atStart) {
+          const ext = bridge && bridge.length >= 2 ? [...bridge].reverse().slice(0, -1) : [bestTarget];
+          segs[i].pts = [...ext, ...segs[i].pts];
+        } else {
+          const ext = bridge && bridge.length >= 2 ? bridge.slice(1) : [bestTarget];
+          segs[i].pts = [...segs[i].pts, ...ext];
+        }
+        segs[i].len = polyLengthM(segs[i].pts, segs[i].pts[0][0]);
+      }
+    };
+    tryBridgeEnd(false);
+    tryBridgeEnd(true);
+  }
+
+  return segs;
+}
+
 async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
   const cfg = pickOsmGridConfig();
   if (!cfg) return null;
@@ -2983,9 +3182,22 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
     return null;
   }
 
-  const validSegments = [];
-  for (const seg of ground.closedSegments.slice(0, 10)) {
-    const snapped = await buildPreciseSegmentFromGround(seg, osmGrid, ground.o45Markers);
+  // Detect internal/shared junction nodes referenced by 2+ closed segments so we never carve artificial 14 m gaps into them
+  const segList = ground.closedSegments.slice(0, 10);
+  const nodeRefCounts = new Map();
+  for (const seg of segList) {
+    for (const id of [seg?.startNode, seg?.endNode]) {
+      if (id != null && Number.isFinite(Number(id))) {
+        const num = Number(id);
+        nodeRefCounts.set(num, (nodeRefCounts.get(num) || 0) + 1);
+      }
+    }
+  }
+  const sharedNodeIds = new Set([...nodeRefCounts.entries()].filter(([, c]) => c >= 2).map(([id]) => id));
+
+  let validSegments = [];
+  for (const seg of segList) {
+    const snapped = await buildPreciseSegmentFromGround(seg, osmGrid, ground.o45Markers, sharedNodeIds);
     if (snapped && snapped.length >= 2) {
       const segLen = polyLengthM(snapped, snapped[0][0]);
       if (segLen >= 8 && segLen <= 4500) {
@@ -2995,6 +3207,7 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
   }
 
   if (!validSegments.length) return null;
+  validSegments = healClosureSegments(validSegments, osmGrid.ways);
   validSegments.sort((a, b) => b.len - a.len);
 
   state.closurePts = validSegments[0].pts;
