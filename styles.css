@@ -229,6 +229,14 @@ body {
   border-radius: 50%;
   display: inline-block;
 }
+.dot.closure-stripe {
+  width: 18px;
+  height: 8px;
+  border-radius: 3px;
+  border: 1px solid #991b1b;
+  background: repeating-linear-gradient(90deg, #dc2626 0 4px, #ffffff 4px 8px);
+}
+.dot.purple { background: #9333ea; }
 .dot.red { background: var(--red); }
 .dot.yellow { background: var(--yellow); }
 .dot.green { background: var(--green); }

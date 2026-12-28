@@ -36,6 +36,9 @@ L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
   attribution: '&copy; OpenStreetMap',
 }).addTo(map);
 
+const closurePane = map.createPane('closurePane');
+closurePane.style.zIndex = '460';
+
 const layerCenter = L.layerGroup().addTo(map);
 const layerDraw = L.layerGroup().addTo(map);
 const layerStops = L.layerGroup().addTo(map);
@@ -77,9 +80,33 @@ function redrawUserLines() {
   const drawSegmentWithHandles = (getSeg, setSeg, isPrimary) => {
     const seg = getSeg();
     if (!seg || !seg.length) return;
-    let poly = null;
+    let polyHalo = null;
+    let polyBase = null;
+    let polyStripe = null;
     if (seg.length > 1) {
-      poly = L.polyline(seg, { color: '#dc2626', weight: 6, opacity: 0.9 }).addTo(layerDraw);
+      polyHalo = L.polyline(seg, {
+        pane: 'closurePane',
+        color: '#7f1d1d',
+        weight: 10,
+        opacity: 0.9,
+        interactive: false,
+      }).addTo(layerDraw);
+      polyBase = L.polyline(seg, {
+        pane: 'closurePane',
+        color: '#ffffff',
+        weight: 6.5,
+        opacity: 1,
+        interactive: false,
+      }).addTo(layerDraw);
+      polyStripe = L.polyline(seg, {
+        pane: 'closurePane',
+        color: '#dc2626',
+        weight: 6.5,
+        dashArray: '10 8',
+        lineCap: 'butt',
+        opacity: 1,
+        interactive: false,
+      }).addTo(layerDraw);
     }
     const handleIndices = seg.length <= 2 ? seg.map((_, i) => i) : [0, seg.length - 1];
     handleIndices.forEach((origIdx) => {
@@ -112,7 +139,9 @@ function redrawUserLines() {
           cur[curIdx] = moved;
         }
         setSeg(cur);
-        if (poly) poly.setLatLngs(cur);
+        if (polyHalo) polyHalo.setLatLngs(cur);
+        if (polyBase) polyBase.setLatLngs(cur);
+        if (polyStripe) polyStripe.setLatLngs(cur);
       });
       handle.on('dragend', () => {
         if (!isPrimary) return;
@@ -2961,7 +2990,7 @@ function renderResults(data) {
       .bindPopup(`<b>${s.name}</b><br/>Afstand: ${s.dist} m`);
   });
 
-  const colors = { direct: '#dc2626', indirect: '#d97706', unaffected: '#15803d' };
+  const colors = { direct: '#9333ea', indirect: '#d97706', unaffected: '#15803d' };
   const labels = { direct: 'Direkte berørt', indirect: 'Indirekte / nærhed', unaffected: 'Ikke berørt' };
 
   const routeLayers = [];
