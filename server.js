@@ -428,7 +428,7 @@ VIGTIGT FOR NT-OMLÆGNINGSKORT (NT-logo / MapCentia) & LANDEVEJE:
 - Den mørkegrå streg er busrutens normale rute (her sidder O45-spærrebomme og rundt vejarbejder-ikon); den røde stiplede streg er omkørslen.
 - Pas særligt på parallelle hovedveje: sammenhold den mørkegrå streg, omkørslen, landemærker og evt. vejnavn i filnavnet.
 - Røde tværstreger hen over en vej (fx på Google Maps-omkørselskort) er også en fysisk spærring.
-- Hvis spærringen ligger på en lang landevej uden husnummer/sidevej lige ved spærringen, udfyld "relativeLocation": {"from": "kryds 1, postnr by", "to": "kryds 2, postnr by", "fraction": 0.05..0.95} ud fra spærringens visuelle position på oversigtskortet (ellers null).${cropHint}
+- Hvis spærringen ligger på en lang landevej uden husnummer/sidevej lige ved spærringen, udfyld "relativeLocation": {"from": "kryds 1, postnr by", "to": "kryds 2, postnr by", "fraction": <visuelt målt forhold 0.05..0.95>, "sideRoadDir": "west"|"east"|"north"|"south"|null, "closureOffsetFromSideRoad": "north"|"south"|"east"|"west"|"at"|null} ud fra spærringens visuelle position på oversigtskortet + evt. sidevej/stikvej i nærbilledet (ellers null).${cropHint}
 ${extractedText ? `\nUdtrukket tekst / filnavn fra dokumentet:\n${extractedText.slice(0, 3000)}` : ''}`;
 
   const parts = [

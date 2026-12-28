@@ -739,7 +739,154 @@ function slicePolyByDistance(poly, startDist, endDist, refLat) {
   return out.length >= 2 ? out : poly;
 }
 
-async function locateViaRelativeHint(rel, cityPart) {
+function normalizeCompassDir(d) {
+  const s = String(d || '').trim().toLowerCase();
+  if (/^(w|west|vest)$/.test(s)) return 'west';
+  if (/^(e|east|øst|ost)$/.test(s)) return 'east';
+  if (/^(n|north|nord)$/.test(s)) return 'north';
+  if (/^(s|south|syd)$/.test(s)) return 'south';
+  if (/^(at|ved|over)$/.test(s)) return 'at';
+  return null;
+}
+
+function pointAtPolyDist(poly, targetDist, refLat) {
+  let acc = 0;
+  for (let i = 1; i < poly.length; i++) {
+    const a = poly[i - 1];
+    const b = poly[i];
+    const [ax, ay] = toMetersXY(a[0], a[1], refLat);
+    const [bx, by] = toMetersXY(b[0], b[1], refLat);
+    const segLen = Math.hypot(bx - ax, by - ay);
+    if (acc + segLen >= targetDist && segLen > 1e-6) {
+      const f = Math.max(0, Math.min(1, (targetDist - acc) / segLen));
+      return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+    }
+    acc += segLen;
+  }
+  return poly[poly.length - 1];
+}
+
+function distanceAlongPolyToPoint(poly, targetPt, refLat) {
+  let bestDistAlong = 0;
+  let bestPerp = Infinity;
+  let acc = 0;
+  const [px, py] = toMetersXY(targetPt[0], targetPt[1], refLat);
+  for (let i = 1; i < poly.length; i++) {
+    const a = poly[i - 1];
+    const b = poly[i];
+    const [ax, ay] = toMetersXY(a[0], a[1], refLat);
+    const [bx, by] = toMetersXY(b[0], b[1], refLat);
+    const dx = bx - ax;
+    const dy = by - ay;
+    const segLen = Math.hypot(dx, dy);
+    if (segLen < 1e-6) continue;
+    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (segLen * segLen)));
+    const qx = ax + t * dx;
+    const qy = ay + t * dy;
+    const d = Math.hypot(px - qx, py - qy);
+    if (d < bestPerp) {
+      bestPerp = d;
+      bestDistAlong = acc + t * segLen;
+    }
+    acc += segLen;
+  }
+  return { distAlong: bestDistAlong, perpDist: bestPerp };
+}
+
+async function findSideRoadJunctionNear(routePts, estPt, wantedDir, street, cityPart) {
+  if (!wantedDir || !['north', 'south', 'east', 'west'].includes(wantedDir)) return null;
+  const refLat = estPt[0];
+  const wayLines = [];
+  const skipHw = /^(footway|cycleway|path|steps|pedestrian|proposed|construction|bus_stop|crossing|bridleway)$/i;
+
+  // Source 1: Nominatim segments of the closed street (captures same-named side branches like Solsbækvej)
+  if (street) {
+    try {
+      const q = cityPart ? `${street}, ${cityPart}` : `${street}, Danmark`;
+      const res = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&polygon_geojson=1&limit=40&q=${encodeURIComponent(q)}`,
+        { headers: { accept: 'application/json' } }
+      );
+      if (res.ok) {
+        const items = await res.json();
+        for (const it of items) {
+          if (it.class !== 'highway' || skipHw.test(it.type || '')) continue;
+          const g = it.geojson;
+          if (g?.type === 'LineString' && g.coordinates?.length >= 2) {
+            wayLines.push({ type: it.type || '', coords: g.coordinates.map(([ln, lt]) => [lt, ln]) });
+          } else if (g?.type === 'MultiLineString') {
+            for (const line of g.coordinates || []) {
+              if (line.length >= 2) wayLines.push({ type: it.type || '', coords: line.map(([ln, lt]) => [lt, ln]) });
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // Source 2: Quick Overpass query for any drivable side roads within 550 m of estPt
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const oq = `[out:json][timeout:4];way(around:550,${estPt[0].toFixed(5)},${estPt[1].toFixed(5)})[highway];out geom;`;
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'data=' + encodeURIComponent(oq),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = await res.json();
+      for (const el of data.elements || []) {
+        const hw = el.tags?.highway || '';
+        if (!hw || skipHw.test(hw) || !Array.isArray(el.geometry) || el.geometry.length < 2) continue;
+        wayLines.push({ type: hw, coords: el.geometry.map((g) => [g.lat, g.lon]) });
+      }
+    }
+  } catch {}
+
+  const candidates = [];
+  const isMinor = (t) => /^(track|service)$/i.test(t || '');
+  for (const w of wayLines) {
+    const c = w.coords;
+    for (const endIdx of [0, c.length - 1]) {
+      const p = c[endIdx];
+      const dToEst = distMeters({ lat: p[0], lon: p[1] }, { lat: estPt[0], lon: estPt[1] });
+      if (dToEst > 550) continue;
+      const { distAlong, perpDist: dEnd } = distanceAlongPolyToPoint(routePts, p, refLat);
+      if (dEnd > 22) continue;
+
+      // Pick a point along the side road ~25-120 m away from the junction
+      let other = null;
+      const step = endIdx === 0 ? 1 : -1;
+      for (let k = endIdx + step; k >= 0 && k < c.length; k += step) {
+        const dk = distMeters({ lat: p[0], lon: p[1] }, { lat: c[k][0], lon: c[k][1] });
+        if (dk >= 25) {
+          other = c[k];
+          break;
+        }
+        other = c[k];
+      }
+      if (!other) continue;
+      const { perpDist: dOther } = distanceAlongPolyToPoint(routePts, other, refLat);
+      if (dOther <= 20) continue; // Continues along main road rather than branching off
+
+      const dlat = other[0] - p[0];
+      const dlon = (other[1] - p[1]) * Math.cos((p[0] * Math.PI) / 180);
+      const dir =
+        Math.abs(dlon) > Math.abs(dlat) ? (dlon < 0 ? 'west' : 'east') : dlat > 0 ? 'north' : 'south';
+      if (dir !== wantedDir) continue;
+      candidates.push({ pt: p, distAlong, dToEst, minor: isMinor(w.type) });
+    }
+  }
+
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => Number(a.minor) - Number(b.minor) || a.dToEst - b.dToEst);
+  return candidates[0];
+}
+
+async function locateViaRelativeHint(rel, street, cityPart) {
   if (!rel || !rel.from || !rel.to) return null;
   const rawFrac = Number(rel.fraction);
   const frac = Number.isFinite(rawFrac) ? Math.max(0.05, Math.min(0.95, rawFrac)) : 0.5;
@@ -754,19 +901,53 @@ async function locateViaRelativeHint(rel, cityPart) {
   const totalLen = polyLengthM(routePts, refLat);
   if (totalLen < 30) return null;
 
-  const centerDist = totalLen * frac;
-  const halfSpan = Math.min(45, Math.max(20, totalLen * 0.08));
-  const slice = slicePolyByDistance(
-    routePts,
-    Math.max(0, centerDist - halfSpan),
-    Math.min(totalLen, centerDist + halfSpan),
-    refLat
-  );
+  let startDist = 0;
+  let endDist = totalLen;
+  let snappedNote = '';
+  const estDist = totalLen * frac;
+  const estPt = pointAtPolyDist(routePts, estDist, refLat);
+
+  const sideDir = normalizeCompassDir(rel.sideRoadDir);
+  const offsetDir = normalizeCompassDir(rel.closureOffsetFromSideRoad);
+  const junction = sideDir
+    ? await findSideRoadJunctionNear(routePts, estPt, sideDir, street, cityPart)
+    : null;
+
+  if (junction) {
+    const jDist = junction.distAlong;
+    const span = Math.min(60, Math.max(30, totalLen * 0.08));
+    if (offsetDir && ['north', 'south', 'east', 'west'].includes(offsetDir)) {
+      const pBefore = pointAtPolyDist(routePts, Math.max(0, jDist - 25), refLat);
+      const pAfter = pointAtPolyDist(routePts, Math.min(totalLen, jDist + 25), refLat);
+      const fwdLat = pAfter[0] - pBefore[0];
+      const fwdLon = (pAfter[1] - pBefore[1]) * Math.cos((refLat * Math.PI) / 180);
+      const vecScore =
+        offsetDir === 'north' ? fwdLat : offsetDir === 'south' ? -fwdLat : offsetDir === 'east' ? fwdLon : -fwdLon;
+      if (vecScore >= 0) {
+        startDist = jDist;
+        endDist = Math.min(totalLen, jDist + span);
+      } else {
+        startDist = Math.max(0, jDist - span);
+        endDist = jDist;
+      }
+    } else {
+      startDist = Math.max(0, jDist - span / 2);
+      endDist = Math.min(totalLen, jDist + span / 2);
+    }
+    snappedNote = `ved sidevej mod ${sideDir}`;
+  } else {
+    const halfSpan = Math.min(45, Math.max(20, totalLen * 0.08));
+    startDist = Math.max(0, estDist - halfSpan);
+    endDist = Math.min(totalLen, estDist + halfSpan);
+  }
+
+  const slice = slicePolyByDistance(routePts, startDist, endDist, refLat);
   const midPt = slice[Math.floor(slice.length / 2)];
   return {
     pts: slice,
     midPt,
     pct: Math.round(frac * 100),
+    snappedNote,
     fromLabel: String(rel.from).split(',')[0].trim(),
     toLabel: String(rel.to).split(',')[0].trim(),
   };
@@ -803,14 +984,16 @@ async function locateFromAiInfo(info) {
 
   const hasSpecificLoc = closureLocs.some(isSpecificClosureLoc);
   if (!hasSpecificLoc && info?.relativeLocation?.from && info?.relativeLocation?.to) {
-    const relHit = await locateViaRelativeHint(info.relativeLocation, cityPart);
+    const relHit = await locateViaRelativeHint(info.relativeLocation, street, cityPart);
     if (relHit) {
       state.currentAddress = rawAddr || `${street}${cityPart ? `, ${cityPart}` : ''}`;
       setCenter(relHit.midPt[0], relHit.midPt[1], false);
       state.closurePts = relHit.pts;
       redrawUserLines();
       map.fitBounds(L.latLngBounds(state.closurePts), { padding: [70, 70], maxZoom: 16 });
-      return `relativ placering (~${relHit.pct}% fra ${relHit.fromLabel} mod ${relHit.toLabel})`;
+      return relHit.snappedNote
+        ? `spærring ${relHit.snappedNote} (mellem ${relHit.fromLabel} og ${relHit.toLabel})`
+        : `relativ placering (~${relHit.pct}% fra ${relHit.fromLabel} mod ${relHit.toLabel})`;
     }
   }
 
@@ -1221,7 +1404,9 @@ const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekend
 - C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller røde tværstreger/markeringer hen over en vej (fx på Google Maps-omkørselskort) = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
 - RELATIV PLACERING PÅ LANDEVEJE ("relativeLocation"): Hvis spærringen (røde tværstreger, O45-bomme eller vejarbejder-ikon) ligger ude på en lang vej UDEN synligt husnummer og UDEN en navngivet sidevej lige ved spærringen (fx ved et vandløb/bro mellem to kryds):
   * Opfind IKKE et falsk kryds eller husnummer i "closureLocations".
-  * Udfyld i stedet "relativeLocation": {"from": "nærmeste navngivne kryds i den ene ende (Vej A & Vej B, postnr by)", "to": "nærmeste navngivne kryds i den anden ende (Vej A & Vej C, postnr by)", "fraction": <tal mellem 0.05 og 0.95>}, hvor "fraction" måles visuelt på oversigtskortet (Billede 1) som hvor langt spærringen ligger fra "from" mod "to" (fx 0.25 = en fjerdedel fra "from", 0.50 = midtvejs, 0.72 = ca. tre fjerdedele fra "from" mod "to"). Brug gerne omkørslens start- og slutkryds langs den spærrede vej! Ellers sæt "relativeLocation" til null.
+  * Udfyld i stedet "relativeLocation": {"from": "nærmeste navngivne kryds i den ene ende (Vej A & Vej B, postnr by)", "to": "nærmeste navngivne kryds i den anden ende (Vej A & Vej C, postnr by)", "fraction": <målt tal mellem 0.05 og 0.95>, "sideRoadDir": "west"|"east"|"north"|"south"|null, "closureOffsetFromSideRoad": "north"|"south"|"east"|"west"|"at"|null}.
+  * Mål "fraction" NØJAGTIGT visuelt som pixel-forholdet langs vejen på oversigtskortet (Billede 1) fra "from" til spærringen delt med hele strækningen fra "from" til "to" (brug gerne omkørslens start- og slutkryds langs den spærrede vej).
+  * Kig nøje i nærbilledet (Billede 2) lige ved spærringen: Hvis en unavngiven sidevej/stikvej grener ud fra den spærrede vej lige ved/under/over spærringen, angiv hvilken retning sidevejen går i ("sideRoadDir": "west", "east", "north" eller "south"), og om spærringen ligger "north", "south", "east", "west" for eller "at" den sidevej ("closureOffsetFromSideRoad"). Ellers sæt begge til null. Hvis spærringen har et rigtigt navngivet kryds eller husnummer i "closureLocations", sæt "relativeLocation" til null.
 - L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
 - O41 / gule skilte med sort pil eller gul linje = OMKØRSEL ("detourDescription") — må IKKE forveksles med selve spærringen.
 - Sæt "address" til den vej, hvor skiltet/spærringen faktisk sidder + postnr. og by (ikke automatisk hovedvejen fra titlen).`;
