@@ -415,6 +415,7 @@ Udtræk følgende som ren JSON (uden markdown-kodeblok):
   "lon": <tal eller null hvis ikke synlig>,
   "closureLocations": ["præcis adresse eller kryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
   "closedIntersections": ["kryds der selv er spærret af 2+ O45-bomme i vinkel (ellers [])"],
+  "betweenCrossStreets": ["tværvej 1 på den ene side af spærringen", "tværvej 2 på den anden side (hvis synlige)"],
   "relativeLocation": null,
   "signsFound": ["kort liste over fundne skilte"],
   "closedStreet": "navn på den spærrede vej",
@@ -423,10 +424,9 @@ Udtræk følgende som ren JSON (uden markdown-kodeblok):
   "blindVejInfo": "hvor der er skiltet med blind vej",
   "notes": "vigtige detaljer om kryds der stadig er åbne eller lukkede"
 }
-VIGTIGT FOR NT-OMLÆGNINGSKORT (NT-logo / MapCentia) & LANDEVEJE:
-- Tal i små grå ruteskjolde (fx [158], [200], [81]) og tal forrest i filnavnet er BUSRUTENUMRE — de må ALDRIG bruges som husnummer!
-- Den mørkegrå streg er busrutens normale rute (her sidder O45-spærrebomme og rundt vejarbejder-ikon); den røde stiplede streg er omkørslen.
-- Pas særligt på parallelle hovedveje: sammenhold den mørkegrå streg, omkørslen, landemærker og evt. vejnavn i filnavnet.
+VIGTIGT FOR NT-OMLÆGNINGSKORT (NT-logo / MapCentia), KRYDS & LANDEVEJE:
+- På almindelige kommunale skilteplaner: ignorér filnavn og tegningshoved for vejnavn — gader skifter ofte navn på hver side af en hovedvej (fx Lundevej vs. Fasanvej ved Barfredsvej). Tjek altid hvilke to tværveje spærringen ligger imellem ("betweenCrossStreets").
+- På NT-kort: tal i små grå ruteskjolde (fx [158], [200], [81]) og tal forrest i filnavnet er BUSRUTENUMRE — de må ALDRIG bruges som husnummer! Den mørkegrå streg er busrutens normale rute; den røde stiplede streg er omkørslen. Pas på parallelle hovedveje.
 - Røde tværstreger hen over en vej (fx på Google Maps-omkørselskort) er også en fysisk spærring.
 - Hvis spærringen ligger på en lang landevej uden husnummer/sidevej lige ved spærringen, udfyld "relativeLocation": {"from": "kryds 1, postnr by", "to": "kryds 2, postnr by", "fraction": <visuelt målt forhold 0.05..0.95>, "sideRoadDir": "west"|"east"|"north"|"south"|null, "closureOffsetFromSideRoad": "north"|"south"|"east"|"west"|"at"|null} ud fra spærringens visuelle position på oversigtskortet + evt. sidevej/stikvej i nærbilledet (ellers null).${cropHint}
 ${extractedText ? `\nUdtrukket tekst / filnavn fra dokumentet:\n${extractedText.slice(0, 3000)}` : ''}`;

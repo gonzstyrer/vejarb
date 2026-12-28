@@ -953,6 +953,86 @@ async function locateViaRelativeHint(rel, street, cityPart) {
   };
 }
 
+async function resolveStreetBetweenCrossStreets(street, crossStreets, cityPart, o45Points) {
+  if (!street || !Array.isArray(crossStreets) || crossStreets.length < 2 || !o45Points.length) return null;
+  const [crossA, crossB] = crossStreets.map((s) => String(s || '').trim()).filter(Boolean);
+  if (!crossA || !crossB || normStreetName(crossA) === normStreetName(crossB)) return null;
+
+  const refPt = o45Points[0];
+  const getClosestOnRoad = async (roadName, targetPt) => {
+    const q = cityPart ? `${roadName}, ${cityPart}` : `${roadName}, Danmark`;
+    let segs = await fetchNominatimRoadSegments(q);
+    if (!segs.length) segs = await fetchNominatimRoadSegments(roadName, targetPt);
+    if (!segs.length) return null;
+    let best = null;
+    let bestD = Infinity;
+    for (const [p1, p2] of segs) {
+      for (const p of [p1, p2]) {
+        const d = distMeters({ lat: p[0], lon: p[1] }, targetPt);
+        if (d < bestD) {
+          bestD = d;
+          best = { lat: p[0], lon: p[1] };
+        }
+      }
+    }
+    return bestD <= 2000 ? best : null;
+  };
+
+  // Anchor crossA/crossB via exact intersection with street if available, otherwise closest road point
+  let ptA =
+    (await geocodeIntersectionOSM(street, crossA, cityPart, refPt)) ||
+    (await getClosestOnRoad(crossA, refPt));
+  let ptB =
+    (await geocodeIntersectionOSM(street, crossB, cityPart, ptA || refPt)) ||
+    (await getClosestOnRoad(crossB, ptA || refPt));
+  if (!ptA || !ptB) return null;
+  const spanM = distMeters(ptA, ptB);
+  if (spanM < 25 || spanM > 1500) return null;
+
+  const refLat = (ptA.lat + ptB.lat) / 2;
+  const [ax, ay] = toMetersXY(ptA.lat, ptA.lon, refLat);
+  const [bx, by] = toMetersXY(ptB.lat, ptB.lon, refLat);
+  const vx = bx - ax;
+  const vy = by - ay;
+  const len2 = vx * vx + vy * vy;
+  if (len2 < 400) return null;
+
+  const tVals = o45Points.map((p) => {
+    const [px, py] = toMetersXY(p.lat, p.lon, refLat);
+    return ((px - ax) * vx + (py - ay) * vy) / len2;
+  });
+  const avgT = tVals.reduce((s, v) => s + v, 0) / tVals.length;
+  // Points already lie between crossA and crossB -> no correction needed
+  if (avgT >= -0.08 && avgT <= 1.08) return null;
+
+  // Ask OSRM for the actual street name connecting crossA and crossB
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const url = `https://router.project-osrm.org/route/v1/driving/${ptA.lon.toFixed(6)},${ptA.lat.toFixed(6)};${ptB.lon.toFixed(6)},${ptB.lat.toFixed(6)}?overview=false&steps=true`;
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = await res.json();
+    const steps = data.routes?.[0]?.legs?.[0]?.steps || [];
+    const normCur = normStreetName(street);
+    const normA = normStreetName(crossA);
+    const normB = normStreetName(crossB);
+    const distByName = new Map();
+    for (const st of steps) {
+      const n = String(st.name || '').trim();
+      const nn = normStreetName(n);
+      if (!nn || nn === normCur || nn === normA || nn === normB) continue;
+      distByName.set(n, (distByName.get(n) || 0) + (st.distance || 0));
+    }
+    const ranked = [...distByName.entries()].sort((a, b) => b[1] - a[1]);
+    if (ranked.length && ranked[0][1] >= 25) {
+      return { newStreet: ranked[0][0], anchorBetween: { lat: (ptA.lat + ptB.lat) / 2, lon: (ptA.lon + ptB.lon) / 2 }, crossA, crossB };
+    }
+  } catch {}
+  return null;
+}
+
 async function locateFromAiInfo(info) {
   state.closurePts = [];
   state.detourPts = [];
@@ -998,32 +1078,62 @@ async function locateFromAiInfo(info) {
   }
 
   if (closureLocs.length) {
-    // Geocode exact addresses first so intersections can use them as an anchor point
-    const results = new Array(closureLocs.length).fill(null);
-    let anchorPt = null;
-    for (let i = 0; i < closureLocs.length; i++) {
-      if (!isIntersectionQuery(closureLocs[i])) {
-        const hit = await geocodeSingleQuery(closureLocs[i], cityPart, null);
-        if (hit) {
-          results[i] = hit;
-          if (!anchorPt) anchorPt = hit;
+    const geocodeClosureList = async (locs, initialAnchor = null) => {
+      const results = new Array(locs.length).fill(null);
+      let anchorPt = initialAnchor;
+      for (let i = 0; i < locs.length; i++) {
+        if (!isIntersectionQuery(locs[i])) {
+          const hit = await geocodeSingleQuery(locs[i], cityPart, anchorPt);
+          if (hit) {
+            results[i] = hit;
+            if (!anchorPt) anchorPt = hit;
+          }
+        }
+      }
+      for (let i = 0; i < locs.length; i++) {
+        if (isIntersectionQuery(locs[i])) {
+          const hit = await geocodeSingleQuery(locs[i], cityPart, anchorPt);
+          if (hit) {
+            results[i] = {
+              ...hit,
+              isIntersection: true,
+              isClosedIntersection: matchesClosedInter(locs[i]),
+            };
+            if (!anchorPt) anchorPt = hit;
+          }
+        }
+      }
+      return results.filter(Boolean);
+    };
+
+    let o45Points = await geocodeClosureList(closureLocs, null);
+    let correctedStreetNote = '';
+
+    // Verify points lie between betweenCrossStreets (catches street name change across a major intersection, e.g. Lundevej <-> Fasanvej across Barfredsvej)
+    if (o45Points.length && street && Array.isArray(info?.betweenCrossStreets) && info.betweenCrossStreets.length >= 2) {
+      const fix = await resolveStreetBetweenCrossStreets(street, info.betweenCrossStreets, cityPart, o45Points);
+      if (fix?.newStreet) {
+        const escapedOld = street.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const reOld = new RegExp(escapedOld, 'gi');
+        const fixedLocs = closureLocs.map((loc) => {
+          const replaced = loc.replace(reOld, fix.newStreet);
+          // Avoid degenerate "Fasanvej & Fasanvej" when original was "Fasanvej & Lundevej"
+          if (isIntersectionQuery(replaced)) {
+            const m = normalizeGeoQuery(replaced).split(',')[0].match(/^(.+?)\s*(?:&|\/|\bog\b|\bved\b)\s*(.+)$/i);
+            if (m && normStreetName(m[1]) === normStreetName(m[2])) {
+              return `${fix.newStreet} & ${fix.crossA}${cityPart ? `, ${cityPart}` : ''}`;
+            }
+          }
+          return replaced;
+        });
+        const retryPts = await geocodeClosureList(fixedLocs, fix.anchorBetween);
+        if (retryPts.length) {
+          o45Points = retryPts;
+          correctedStreetNote = ` (korrigeret til ${fix.newStreet} mellem ${fix.crossA} og ${fix.crossB})`;
         }
       }
     }
-    for (let i = 0; i < closureLocs.length; i++) {
-      if (isIntersectionQuery(closureLocs[i])) {
-        const hit = await geocodeSingleQuery(closureLocs[i], cityPart, anchorPt);
-        if (hit) {
-          results[i] = {
-            ...hit,
-            isIntersection: true,
-            isClosedIntersection: matchesClosedInter(closureLocs[i]),
-          };
-          if (!anchorPt) anchorPt = hit;
-        }
-      }
-    }
-    const o45Points = results.filter(Boolean);
+
     if (o45Points.length === 1) {
       const p0 = o45Points[0];
       state.currentAddress = p0.label;
@@ -1035,11 +1145,11 @@ async function locateFromAiInfo(info) {
           state.closurePts = insetPts;
           redrawUserLines();
           map.fitBounds(L.latLngBounds(state.closurePts), { padding: [60, 60], maxZoom: 17 });
-          return `O45-skilt rykket ind på ${street || 'spærret vej'} (${p0.label})`;
+          return `O45-skilt rykket ind på ${street || 'spærret vej'} (${p0.label})${correctedStreetNote}`;
         }
       }
       setCenter(p0.lat, p0.lon, true);
-      return `O45-skilt via ${p0.via} (${p0.label})`;
+      return `O45-skilt via ${p0.via} (${p0.label})${correctedStreetNote}`;
     }
     if (o45Points.length >= 2) {
       const orderedPts = orderPointsEndToEnd(o45Points);
@@ -1061,7 +1171,7 @@ async function locateFromAiInfo(info) {
       state.closurePts = snappedPts;
       redrawUserLines();
       map.fitBounds(L.latLngBounds(state.closurePts), { padding: [55, 55], maxZoom: 17 });
-      return `${o45Points.length} O45-skilte (spærret strækning tegnet langs vej)`;
+      return `${o45Points.length} O45-skilte (spærret strækning tegnet langs vej)${correctedStreetNote}`;
     }
   }
 
@@ -1392,7 +1502,7 @@ $('btn-clear-lessons').addEventListener('click', () => {
 });
 
 const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
-- HØJESTE PRIORITET — SKILTETS FAKTISKE PLACERING & PIL: Ignorér vejnavnet i projektets overskrift/titel, når du bestemmer "closedStreet" og "closureLocations"! Brug kun tegningshovedet/titlen til at finde BY og POSTNUMMER. Kig i stedet visuelt på selve kortet efter hvert O45- og C21-skilt, følg den tynde streg/pil fra skiltet ind på den konkrete vej, og aflæs vejnavnet langs PRÆCIS dén vej + de krydsende veje ved skiltet.
+- HØJESTE PRIORITET — SKILTETS FAKTISKE PLACERING, PIL & VEJNAVNESKIFT VED KRYDS: Ignorér vejnavnet i projektets overskrift/titel OG i filnavnet på almindelige skilteplaner (brug KUN filnavn som vejnavne-hint på NT-omlægningskort med NT-logo)! Mange danske gader skifter navn på hver side af en krydsende hovedvej (fx "Lundevej" vest for Barfredsvej bliver til "Fasanvej" øst for Barfredsvej mod Ørnevej — og begge sider kan have husnummer 4-6!). Kig derfor altid visuelt på selve kortet, følg pilen fra hvert O45-/C21-skilt ind på den konkrete vej, tjek hvilken SIDE af hovedkrydset spærringen ligger på (mellem hvilke to tværveje/landemærker, fx mellem Barfredsvej og Ørnevej), og angiv altid de to nærmeste krydsende tværveje på hver side af spærringen i "betweenCrossStreets" (fx ["Barfredsvej", "Ørnevej"]).
 - O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! TÆL HVER ENESTE rød/hvide O45-bom på kortet — både vandrette og lodrette — OGSÅ hvis en O45-bom står lige under en gul F14-pil eller ved et vejnummer (fx "[585]") uden vejnavn lige ved siden af (følg i så fald vejnummeret/hovedvejen ud på hele planen for at finde vejnavnet, fx "Gærumvej"). Skriv alle O45-steder i "closureLocations".
 - ÅBENT VS. LUKKET KRYDS ("closedIntersections"): Hvis der kun står ÉN O45-bom på sidevejen før en hovedvej (fx på L.P. Houmøllers Vej før Gærumvej, eller på Rimmensgade før Rådhus Allé), er hovedvejen ÅBEN og skal IKKE i "closedIntersections". Hvis der derimod står TO O45-bomme i vinkel/på flere sider af selve krydset (fx både på tværvejen Elias Andersens Vej OG på L.P. Houmøllers Vej ved/syd for krydset), er SELVE KRYDSET spærret — skriv da krydset i "closedIntersections"!
 - RUNDT VEJARBEJDER-IKON & NT-OMLÆGNINGSKORT (NT-logo / MapCentia):
@@ -1420,6 +1530,7 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
   "lon": null,
   "closureLocations": ["præcis adresse/husnr eller vejkryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
   "closedIntersections": ["kryds der selv er spærret af 2+ O45-bomme i vinkel (ellers tom liste [])"],
+  "betweenCrossStreets": ["nærmeste krydsende tværvej på den ene side af spærringen", "nærmeste krydsende tværvej på den anden side"],
   "relativeLocation": null,
   "signsFound": ["kort liste over hvilke skilte du ser og hvor"],
   "closedStreet": "navn på spærret vej",
@@ -1516,7 +1627,7 @@ async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, on
     ? '\n- VIGTIGT OM BILLEDE 1 + BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Billede 2 er et skarpt zoom-udsnit af arbejdsområdet. Brug BILLEDE 2 til nøjagtigt at aflæse O45-skilte, pilene og vejnavnene — men tjek ALTID også BILLEDE 1 (hele planen) for yderligere O45-skilte længere oppe/nede ad vejen, som evt. blev skåret af i nærbilledet, så ALLE spærrings-ender kommer med i "closureLocations".'
     : '';
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
-{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"relativeLocation":null,"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
+{"title":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"betweenCrossStreets":[],"relativeLocation":null,"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${DANISH_SIGNS_GUIDE}
 VIGTIGT:
 - Start med at tælle ALLE rød/hvide O45-spærrebomme (både vandrette og lodrette — også dem lige under en gul F14-pil eller ved et vejnummer som [585]!), C21-skilte og runde sort/hvide vejarbejder-ikoner (figur med skovl, fx på NT-kort). Hvis en hovedvej ved en O45-bom kun viser et vejnummer (fx 585) i nærbilledet, så find vejens rigtige navn (fx Gærumvej) på billede 1 (hele planen).
