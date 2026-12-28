@@ -583,6 +583,40 @@ function trimPolyEnd(poly, trimMeters, fromEnd, refLat) {
   return fromEnd ? pts.reverse() : pts;
 }
 
+async function buildInsetClosureFromSingleIntersection(hit, closedStreet, cityPart) {
+  const streetName = (closedStreet || (hit.label || '').split(/[&/,]/)[0] || '').trim();
+  if (!streetName) return null;
+  const qA = cityPart ? `${streetName}, ${cityPart}` : `${streetName}, Danmark`;
+  let segs = await fetchNominatimRoadSegments(qA);
+  if (!segs.length) segs = await fetchNominatimRoadSegments(streetName, hit);
+  if (!segs.length) return null;
+
+  const candidates = [];
+  for (const [p1, p2] of segs) {
+    for (const p of [p1, p2]) {
+      const d = distMeters(hit, { lat: p[0], lon: p[1] });
+      if (d >= 20 && d <= 500) candidates.push({ lat: p[0], lon: p[1], d });
+    }
+  }
+  if (!candidates.length) return null;
+  const preferred = candidates.filter((c) => c.d >= 45 && c.d <= 220).sort((a, b) => a.d - b.d);
+  const farPt = preferred[0] || candidates.sort((a, b) => Math.abs(a.d - 80) - Math.abs(b.d - 80))[0];
+  if (!farPt) return null;
+
+  let snapped = await snapClosureLineToRoad([hit, farPt]);
+  const refLat = hit.lat;
+  const totalLen = polyLengthM(snapped, refLat);
+  if (totalLen < 32) return null;
+
+  const insetStart = totalLen >= 52 ? 18 : 14;
+  snapped = trimPolyEnd(snapped, insetStart, false, refLat);
+  const afterInset = polyLengthM(snapped, refLat);
+  if (afterInset > 38) {
+    snapped = trimPolyEnd(snapped, afterInset - 36, true, refLat);
+  }
+  return snapped.length >= 2 ? snapped : null;
+}
+
 function normalizeGeoQuery(q) {
   return (q || '')
     .replace(/\s*\([^)]*\)\s*/g, ' ')
@@ -689,9 +723,21 @@ async function locateFromAiInfo(info) {
     }
     const o45Points = results.filter(Boolean);
     if (o45Points.length === 1) {
-      $('address-input').value = o45Points[0].label;
-      setCenter(o45Points[0].lat, o45Points[0].lon, true);
-      return `O45-skilt via ${o45Points[0].via} (${o45Points[0].label})`;
+      const p0 = o45Points[0];
+      $('address-input').value = p0.label;
+      if (p0.isIntersection && !p0.isClosedIntersection) {
+        const insetPts = await buildInsetClosureFromSingleIntersection(p0, street, cityPart);
+        if (insetPts) {
+          const midPt = insetPts[Math.floor(insetPts.length / 2)];
+          setCenter(midPt[0], midPt[1], false);
+          state.closurePts = insetPts;
+          redrawUserLines();
+          map.fitBounds(L.latLngBounds(state.closurePts), { padding: [60, 60], maxZoom: 17 });
+          return `O45-skilt rykket ind på ${street || 'spærret vej'} (${p0.label})`;
+        }
+      }
+      setCenter(p0.lat, p0.lon, true);
+      return `O45-skilt via ${p0.via} (${p0.label})`;
     }
     if (o45Points.length >= 2) {
       const orderedPts = orderPointsEndToEnd(o45Points);
