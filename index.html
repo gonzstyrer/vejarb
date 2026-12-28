@@ -27,7 +27,7 @@
       href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=20261228v" />
+    <link rel="stylesheet" href="styles.css?v=20261228z" />
   </head>
   <body>
     <header class="topbar">
@@ -157,6 +157,21 @@
             Tip: Træk i de røde prikker på kortet for at justere spærringen, eller tegn manuelt (dobbeltklik for at afslutte).
           </p>
 
+          <div class="form-row oneway-row">
+            <label for="oneway-select">Trafikretning på strækningen</label>
+            <select id="oneway-select">
+              <option value="">Begge retninger spærret</option>
+              <option value="north">Ensrettet — tilladt mod Nord (↑)</option>
+              <option value="northeast">Ensrettet — tilladt mod Nordøst (↗)</option>
+              <option value="east">Ensrettet — tilladt mod Øst (→)</option>
+              <option value="southeast">Ensrettet — tilladt mod Sydøst (↘)</option>
+              <option value="south">Ensrettet — tilladt mod Syd (↓)</option>
+              <option value="southwest">Ensrettet — tilladt mod Sydvest (↙)</option>
+              <option value="west">Ensrettet — tilladt mod Vest (←)</option>
+              <option value="northwest">Ensrettet — tilladt mod Nordvest (↖)</option>
+            </select>
+          </div>
+
           <button id="btn-check" class="btn btn-primary btn-full" type="button">
             🔍 Tjek busruter mod Rejseplanen
           </button>
@@ -228,6 +243,6 @@
     </dialog>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-    <script type="module" src="app.js?v=20261228y"></script>
+    <script type="module" src="app.js?v=20261228z"></script>
   </body>
 </html>

@@ -687,6 +687,40 @@ textarea {
   font-size: 0.79rem;
 }
 
+.oneway-row {
+  margin-bottom: 12px;
+}
+
+.oneway-row.is-oneway select {
+  border-color: light-dark(#2563eb, #60a5fa);
+  background: light-dark(#eff6ff, rgba(37, 99, 235, 0.16));
+  font-weight: 600;
+}
+
+.oneway-arrow-wrap {
+  background: transparent;
+  border: 0;
+}
+
+.oneway-arrow-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: #1d4ed8;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+}
+
+.oneway-arrow-badge svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
 /* Buttons */
 .btn {
   border: 1px solid transparent;

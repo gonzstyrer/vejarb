@@ -213,7 +213,51 @@ async function callHafasBatched(reqs, batchSize = 30) {
   return allRes;
 }
 
-async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], extraClosedSegments = [], detourSegments = [], dates }) {
+function compassToVec(dir) {
+  const s = String(dir || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
+  const map = {
+    n: [0, 1], north: [0, 1], nord: [0, 1],
+    s: [0, -1], south: [0, -1], syd: [0, -1],
+    e: [1, 0], east: [1, 0], øst: [1, 0], ost: [1, 0],
+    w: [-1, 0], west: [-1, 0], vest: [-1, 0],
+    ne: [0.707, 0.707], northeast: [0.707, 0.707], nordøst: [0.707, 0.707], nordost: [0.707, 0.707],
+    nw: [-0.707, 0.707], northwest: [-0.707, 0.707], nordvest: [-0.707, 0.707],
+    se: [0.707, -0.707], southeast: [0.707, -0.707], sydøst: [0.707, -0.707], sydost: [0.707, -0.707],
+    sw: [-0.707, -0.707], southwest: [-0.707, -0.707], sydvest: [-0.707, -0.707],
+  };
+  return map[s] || null;
+}
+
+function getRouteTravelVectorNearClosure(poly, closurePoly, refLat) {
+  if (!Array.isArray(poly) || poly.length < 2 || !Array.isArray(closurePoly) || !closurePoly.length) return null;
+  const segs = [];
+  let minSegD = Infinity;
+  for (let i = 0; i < poly.length - 1; i++) {
+    const a = poly[i];
+    const b = poly[i + 1];
+    const d = minDistBetweenPolylines([a, b], closurePoly, refLat);
+    if (d < minSegD) minSegD = d;
+    if (d <= 60) {
+      const [ax, ay] = toMetersXY(a[0], a[1], refLat);
+      const [bx, by] = toMetersXY(b[0], b[1], refLat);
+      segs.push({ d, dx: bx - ax, dy: by - ay });
+    }
+  }
+  if (!segs.length) return null;
+  const closeSegs = segs.filter((s) => s.d <= 30);
+  const chosen = closeSegs.length ? closeSegs : segs.filter((s) => s.d <= minSegD + 20);
+  let sumX = 0;
+  let sumY = 0;
+  for (const s of chosen) {
+    sumX += s.dx;
+    sumY += s.dy;
+  }
+  const len = Math.hypot(sumX, sumY);
+  if (len < 3) return null;
+  return [sumX / len, sumY / len];
+}
+
+async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], extraClosedSegments = [], detourSegments = [], oneWayAllowedDir = '', dates }) {
   const locData = await callHafasGate([
     {
       meth: 'LocGeoPos',
@@ -354,7 +398,15 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], extraC
     });
 
     const minDistClosure = Math.round(Math.min(...preparedClosures.map((c) => minDistBetweenPolylines(fullPoly, c.full, lat))));
-    const minDistCore = Math.round(Math.min(...preparedClosures.map((c) => minDistBetweenPolylines(fullPoly, c.core, lat))));
+    let minDistCore = Infinity;
+    let hitClosure = preparedClosures[0];
+    for (const c of preparedClosures) {
+      const d = Math.round(minDistBetweenPolylines(fullPoly, c.core, lat));
+      if (d < minDistCore) {
+        minDistCore = d;
+        hitClosure = c;
+      }
+    }
     let minDistDetour = Infinity;
     for (const det of detourSegments) {
       const d = minDistBetweenPolylines(fullPoly, det, lat);
@@ -367,6 +419,22 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], extraC
       impact = 'direct';
     } else if (minDistClosure <= 220 || minDistDetour <= 45) {
       impact = 'indirect';
+    }
+
+    let oneWayStatus = null;
+    const allowVec = oneWayAllowedDir ? compassToVec(oneWayAllowedDir) : null;
+    if (isDirect && allowVec) {
+      const travelVec = getRouteTravelVectorNearClosure(fullPoly, hitClosure.full, lat);
+      if (travelVec) {
+        const dot = travelVec[0] * allowVec[0] + travelVec[1] * allowVec[1];
+        if (dot > 0.25) {
+          impact = 'indirect';
+          oneWayStatus = 'with';
+        } else if (dot < -0.25) {
+          impact = 'direct';
+          oneWayStatus = 'against';
+        }
+      }
     }
 
     const stopNames = (jny?.stopL || []).map((s) => locs[s.locX]?.name).filter(Boolean);
@@ -390,6 +458,7 @@ async function checkRoutes({ lat, lon, radius = 2500, closedSegment = [], extraC
       lineName: r.lineName,
       dirTxt: r.dirTxt,
       impact,
+      oneWayStatus,
       minDistClosure,
       minDistDetour: Number.isFinite(minDistDetour) ? Math.round(minDistDetour) : null,
       contextStops,
@@ -428,6 +497,8 @@ Udtræk følgende som ren JSON (uden markdown-kodeblok):
   "signsFound": ["kort liste over fundne skilte"],
   "closedStreet": "navn på den spærrede vej",
   "closedDescription": "præcis beskrivelse af hvilken strækning der er spærret (fra-til)",
+  "oneWayAllowedDir": null,
+  "oneWayDescription": "",
   "detourDescription": "beskrivelse af gul, grøn eller rød stiplet omkørsel hvis vist, ellers tom streng",
   "blindVejInfo": "hvor der er skiltet med blind vej",
   "notes": "vigtige detaljer om kryds der stadig er åbne eller lukkede"
@@ -436,6 +507,7 @@ VIGTIGT FOR NT-OMLÆGNINGSKORT (NT-logo / MapCentia), KRYDS & LANDEVEJE:
 - På almindelige kommunale skilteplaner: ignorér filnavn og tegningshoved for vejnavn — gader skifter ofte navn på hver side af en hovedvej (fx Lundevej vs. Fasanvej ved Barfredsvej). Tjek altid hvilke to tværveje spærringen ligger imellem ("betweenCrossStreets"), og tjek hvilken ende af en tværvej O45-bommen faktisk sidder i (følg hovedvejen ud til kanten af hele planen hvis et skilt delvist dækker vejnavnet, og genbrug aldrig en sidevejs navn langs hovedvejen).
 - På NT-kort: tal i små grå ruteskjolde (fx [158], [200], [81]) og tal forrest i filnavnet er BUSRUTENUMRE — de må ALDRIG bruges som husnummer! Den mørkegrå streg er busrutens normale rute; den røde stiplede streg er omkørslen. Pas på parallelle hovedveje.
 - Røde tværstreger hen over en vej (fx på Google Maps-omkørselskort) er også en fysisk spærring.
+- E19 Ensrettet (blåt skilt med hvid pil + "Ensrettet") + evt. C19 (indkørsel forbudt i modsat ende): hvis strækningen er midlertidigt ensrettet, sæt "oneWayAllowedDir" til kompasretningen for den TILLADTE retning som E19-pilen peger ("north"|"northeast"|"east"|"southeast"|"south"|"southwest"|"west"|"northwest") og kort beskrivelse i "oneWayDescription"; ellers null / "".
 - Hvis spærringen ligger på en lang landevej uden husnummer/sidevej lige ved spærringen, udfyld "relativeLocation": {"from": "kryds 1, postnr by", "to": "kryds 2, postnr by", "fraction": <visuelt målt forhold 0.05..0.95>, "sideRoadDir": "west"|"east"|"north"|"south"|null, "closureOffsetFromSideRoad": "north"|"south"|"east"|"west"|"at"|null} ud fra spærringens visuelle position på oversigtskortet + evt. sidevej/stikvej i nærbilledet (ellers null).${cropHint}
 ${extractedText ? `\nUdtrukket tekst / filnavn fra dokumentet:\n${extractedText.slice(0, 3000)}` : ''}`;
 
