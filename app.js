@@ -13,7 +13,6 @@ const state = {
   closurePts: [],
   extraClosureSegments: [],
   detourPts: [],
-  oneWayAllowedDir: '',
   hasServerApi: false,
   hasServerGeminiKey: false,
   lastResult: null,
@@ -64,54 +63,6 @@ function setCenter(lat, lon, pan = true) {
     if (coordsEl) coordsEl.value = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
   });
   if (pan) map.setView([state.lat, state.lon], Math.max(map.getZoom(), 15));
-}
-
-const ONEWAY_LABELS = {
-  north: 'Nord',
-  northeast: 'Nordøst',
-  east: 'Øst',
-  southeast: 'Sydøst',
-  south: 'Syd',
-  southwest: 'Sydvest',
-  west: 'Vest',
-  northwest: 'Nordvest',
-};
-
-const ONEWAY_ANGLES = {
-  north: 0,
-  northeast: 45,
-  east: 90,
-  southeast: 135,
-  south: 180,
-  southwest: 225,
-  west: 270,
-  northwest: 315,
-};
-
-function normalizeOneWayDir(dir) {
-  const s = String(dir || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
-  const map = {
-    n: 'north', north: 'north', nord: 'north',
-    ne: 'northeast', northeast: 'northeast', nordøst: 'northeast', nordost: 'northeast',
-    e: 'east', east: 'east', øst: 'east', ost: 'east',
-    se: 'southeast', southeast: 'southeast', sydøst: 'southeast', sydost: 'southeast',
-    s: 'south', south: 'south', syd: 'south',
-    sw: 'southwest', southwest: 'southwest', sydvest: 'southwest',
-    w: 'west', west: 'west', vest: 'west',
-    nw: 'northwest', northwest: 'northwest', nordvest: 'northwest',
-  };
-  return map[s] || '';
-}
-
-function setOneWayAllowedDir(dir, shouldRedraw = true) {
-  const norm = normalizeOneWayDir(dir);
-  state.oneWayAllowedDir = norm;
-  const sel = $('oneway-select');
-  if (sel) {
-    sel.value = norm;
-    sel.closest('.oneway-row')?.classList.toggle('is-oneway', Boolean(norm));
-  }
-  if (shouldRedraw) redrawUserLines();
 }
 
 function getAllClosureSegments() {
@@ -197,7 +148,6 @@ function redrawUserLines() {
         const cur = getSeg();
         const mid = cur[Math.floor(cur.length / 2)];
         if (mid) setCenter(mid[0], mid[1], false);
-        if (state.oneWayAllowedDir) redrawUserLines();
       });
     });
   };
@@ -214,26 +164,6 @@ function redrawUserLines() {
       false
     );
   });
-
-  if (state.oneWayAllowedDir) {
-    const dirLabel = ONEWAY_LABELS[state.oneWayAllowedDir] || state.oneWayAllowedDir;
-    const angle = ONEWAY_ANGLES[state.oneWayAllowedDir] ?? 0;
-    const arrowPos =
-      state.closurePts.length >= 2
-        ? pointAtPolyDist(state.closurePts, polyLengthM(state.closurePts, state.closurePts[0][0]) / 2, state.closurePts[0][0])
-        : [state.lat, state.lon];
-    L.marker(arrowPos, {
-      interactive: true,
-      icon: L.divIcon({
-        className: 'oneway-arrow-wrap',
-        html: `<span class="oneway-arrow-badge" style="transform:rotate(${angle}deg)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg></span>`,
-        iconSize: [28, 28],
-        iconAnchor: [14, 14],
-      }),
-    })
-      .addTo(layerDraw)
-      .bindTooltip(`Ensrettet — tilladt mod ${dirLabel}`, { direction: 'top', offset: [0, -14] });
-  }
 
   if (state.detourPts.length === 1) {
     L.circleMarker(state.detourPts[0], { radius: 6, color: '#d97706', fillOpacity: 0.9 }).addTo(layerDraw);
@@ -270,12 +200,10 @@ map.on('dblclick', (e) => {
 
 $('btn-draw-closure').addEventListener('click', () => setDrawMode('closure'));
 $('btn-draw-detour').addEventListener('click', () => setDrawMode('detour'));
-$('oneway-select')?.addEventListener('change', (e) => setOneWayAllowedDir(e.target.value, true));
 $('btn-clear-draw').addEventListener('click', () => {
   state.closurePts = [];
   state.extraClosureSegments = [];
   state.detourPts = [];
-  setOneWayAllowedDir('', false);
   setDrawMode(null);
   redrawUserLines();
 });
@@ -1281,7 +1209,6 @@ async function locateFromAiInfo(info) {
   state.closurePts = [];
   state.extraClosureSegments = [];
   state.detourPts = [];
-  setOneWayAllowedDir(info?.oneWayAllowedDir || '', false);
   redrawUserLines();
 
   const rawAddr = (info?.address || '').trim();
@@ -1528,7 +1455,6 @@ async function handleFile(file) {
   state.closurePts = [];
   state.extraClosureSegments = [];
   state.detourPts = [];
-  setOneWayAllowedDir('', false);
   redrawUserLines();
 
   if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
@@ -1703,17 +1629,12 @@ function renderAiBox(info, labelPrefix, locatedVia = '') {
     Array.isArray(info.closureLocations) && info.closureLocations.length ? info.closureLocations.join(' | ') : '';
   const headline = info.address || info.closedStreet || info.title || 'Skilteplan';
   const locSummary = locatedVia ? `📍 ${locatedVia}` : '⚠️ Ikke fundet automatisk — tegn strækningen på kortet';
-  const oneWayDir = normalizeOneWayDir(info.oneWayAllowedDir || state.oneWayAllowedDir);
-  const oneWayText = oneWayDir
-    ? `Tilladt mod ${ONEWAY_LABELS[oneWayDir]}${info.oneWayDescription ? ` (${info.oneWayDescription})` : ''}`
-    : (info.oneWayDescription || '');
   const rows = [
     info.title ? `<div><b>Plan:</b> ${info.title}</div>` : '',
     info.address ? `<div><b>Adresse:</b> ${info.address}</div>` : '',
     o45Text ? `<div><b>O45-spærringer:</b> ${o45Text}</div>` : '',
     info.closedStreet ? `<div><b>Spærret vej:</b> ${info.closedStreet}</div>` : '',
     info.closedDescription ? `<div><b>Strækning:</b> ${info.closedDescription}</div>` : '',
-    oneWayText ? `<div><b>Ensretning (E19):</b> ${oneWayText}</div>` : '',
     info.detourDescription ? `<div><b>Omkørsel:</b> ${info.detourDescription}</div>` : '',
     info.blindVejInfo ? `<div><b>Blind vej:</b> ${info.blindVejInfo}</div>` : '',
     signsText ? `<div><b>Fundne skilte:</b> ${signsText}</div>` : '',
@@ -1753,7 +1674,6 @@ const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekend
   * Pas særligt på PARALLELLE HOVEDVEJE (fx Mariagervej ved siden af Jyllandsvej): Tjek nøje hvilken af de parallelle veje den mørkegrå streg + spærrebommene faktisk ligger på (sammenhold vejnavnet langs den grå streg, omkørslen, søer/bassiner/kvarternavne og filnavnet — et vejnavn i filnavnet på et NT-kort er et stærkt hint til den spærrede vej, som du skal verificere visuelt mod kortet).
   * Brug KUN husnumre i "closureLocations" hvis et husnummer rent faktisk står trykt på en bygning/parcel i selve kortet (aldrig busrutenumre eller gæt!). Hvis der ikke står husnumre ved O45-bommen, skriv i stedet de nærmeste RIGTIGE kryds eller nærmeste kvarter/stednavn langs selve den spærrede vej (fx "Jyllandsvej & Kirkedal, 9500 Hobro" eller "Jyllandsvej & Mariagervej, 9500 Hobro"). Skriv KUN "Vej A & Vej B" hvis Vej B faktisk møder eller ligger direkte ved den spærrede vej (aldrig en sidevej til en parallel hovedvej).
 - C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller røde tværstreger/markeringer hen over en vej (fx på Google Maps-omkørselskort) = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
-- E19 ENSRETTET (blåt skilt med hvid pil og teksten "Ensrettet") + evt. C19 (indkørsel forbudt i modsat ende): Hvis skilteplanen viser midlertidig ENSRETNING (hvor trafik kun må køre i én retning gennem arbejdsområdet, mens modsatte retning er spærret/omlagt), SKAL du sætte "oneWayAllowedDir" til kompasretningen for den TILLADTE kørselsretning som den hvide pil på E19-skiltet peger (med nord opad på kortet: "north", "northeast", "east", "southeast", "south", "southwest", "west" eller "northwest"), og skrive en kort beskrivelse i "oneWayDescription" (fx "Ensrettet mod øst"). Hvis vejen er HELT spærret i begge retninger uden E19-ensretning, sæt "oneWayAllowedDir": null og "oneWayDescription": "".
 - RELATIV PLACERING PÅ LANDEVEJE ("relativeLocation"): Hvis spærringen (røde tværstreger, O45-bomme eller vejarbejder-ikon) ligger ude på en lang vej UDEN synligt husnummer og UDEN en navngivet sidevej lige ved spærringen (fx ved et vandløb/bro mellem to kryds):
   * Opfind IKKE et falsk kryds eller husnummer i "closureLocations".
   * Udfyld i stedet "relativeLocation": {"from": "nærmeste navngivne kryds i den ene ende (Vej A & Vej B, postnr by)", "to": "nærmeste navngivne kryds i den anden ende (Vej A & Vej C, postnr by)", "fraction": <målt tal mellem 0.05 og 0.95>, "sideRoadDir": "west"|"east"|"north"|"south"|null, "closureOffsetFromSideRoad": "north"|"south"|"east"|"west"|"at"|null}.
@@ -1779,8 +1699,6 @@ const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JS
   "signsFound": ["kort liste over hvilke skilte du ser og hvor"],
   "closedStreet": "navn på spærret vej",
   "closedDescription": "præcis strækning der er fysisk spærret (fra-til)",
-  "oneWayAllowedDir": null,
-  "oneWayDescription": "",
   "detourDescription": "gul omkørsel hvis vist, ellers tom streng",
   "blindVejInfo": "hvor der er skiltet med blind vej"
 }
@@ -1874,7 +1792,7 @@ async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, on
     ? '\n- VIGTIGT OM BILLEDE 1 + BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Billede 2 er et skarpt zoom-udsnit af arbejdsområdet. Brug BILLEDE 2 til nøjagtigt at aflæse O45-skilte, pilene og vejnavnene — men tjek ALTID også BILLEDE 1 (hele planen) for yderligere O45-skilte længere oppe/nede ad vejen, som evt. blev skåret af i nærbilledet, så ALLE spærrings-ender kommer med i "closureLocations".'
     : '';
   const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
-{"title":"","locality":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"betweenCrossStreets":[],"relativeLocation":null,"signsFound":[],"closedStreet":"","closedDescription":"","oneWayAllowedDir":null,"oneWayDescription":"","detourDescription":"","blindVejInfo":""}
+{"title":"","locality":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"betweenCrossStreets":[],"relativeLocation":null,"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
 ${DANISH_SIGNS_GUIDE}
 VIGTIGT:
 - Start med at tælle ALLE rød/hvide O45-spærrebomme (både vandrette og lodrette — også dem lige under en gul F14-pil eller ved et vejnummer som [585]!), C21-skilte og runde sort/hvide vejarbejder-ikoner (figur med skovl, fx på NT-kort). Hvis en hovedvej ved en O45-bom kun viser et vejnummer (fx 585) i nærbilledet, så find vejens rigtige navn (fx Gærumvej) på billede 1 (hele planen).
@@ -2233,13 +2151,11 @@ OPGAVE:
      * Når en ende ER ved et kryds (#): sæt "startOpen": true (eller "endOpen": true) hvis selve krydset er ÅBENT for trafik/omkørsel (fx O45-bom lige før en åben hovedvej eller krydsende vej); sæt false hvis selve krydset er fysisk spærret.
    - KORT SIDEGREN ud fra ét kryds (fx når en ekstra O45-bom står 15-40 m inde på en sidevej som Kammervej NORD for et kryds, eller starten af Søndergade SYDØST for en rundkørsel):
      * Sæt "startNode" til kryds-ID'et, lad "endNode" være null, udfyld det PRÆCISE "roadName" fra OpenStreetMap-kortet (forveksl fx ALDRIG en nordgående sidevej som Kammervej med en sydgående som Kirkestræde!), angiv kompasretning "direction" ("north"|"south"|"east"|"west"|"northeast"|"northwest"|"southeast"|"southwest"), "metersFromNode" (ca. afstand i meter fra krydset ud til O45-bommen, fx 20-40) samt "points": [[x_kryds, y_kryds], [x_o45, y_o45]].
-     * Sæt "startOpen": true hvis selve hovedvejskrydset ved startNode er åbent (fx O45 på en sidevej før en åben hovedvej som Thomas Morilds Vej før Idræts Allé); sæt "startOpen": false hvis hovedvejen ved startNode også er spærret.
-5. ENSRETNING (E19 "Ensrettet" blåt skilt med hvid pil + evt. C19 indkørsel forbudt): Hvis planen viser midlertidig ensretning på strækningen, sæt "oneWayAllowedDir" til kompasretningen for den TILLADTE kørselsretning som E19-pilen peger på kortet ("north"|"northeast"|"east"|"southeast"|"south"|"southwest"|"west"|"northwest"); ellers null.${hintLine}
+     * Sæt "startOpen": true hvis selve hovedvejskrydset ved startNode er åbent (fx O45 på en sidevej før en åben hovedvej som Thomas Morilds Vej før Idræts Allé); sæt "startOpen": false hvis hovedvejen ved startNode også er spærret.${hintLine}
 
 Svar KUN med ren JSON:
 {
   "mapMatches": true,
-  "oneWayAllowedDir": null,
   "o45Markers": [{"label": "præcist vejnavn/kryds fra OpenStreetMap-kortet", "x": 500, "y": 500}],
   "closedSegments": [
     {
@@ -2614,11 +2530,6 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
 
   state.closurePts = validSegments[0].pts;
   state.extraClosureSegments = validSegments.slice(1).map((s) => s.pts);
-  if (ground.oneWayAllowedDir && normalizeOneWayDir(ground.oneWayAllowedDir)) {
-    const ow = normalizeOneWayDir(ground.oneWayAllowedDir);
-    info.oneWayAllowedDir = ow;
-    setOneWayAllowedDir(ow, false);
-  }
 
   const allPts = validSegments.flatMap((s) => s.pts);
   const bounds = L.latLngBounds(allPts);
@@ -2716,7 +2627,6 @@ $('btn-clear-file').addEventListener('click', (e) => {
   state.closurePts = [];
   state.extraClosureSegments = [];
   state.detourPts = [];
-  setOneWayAllowedDir('', false);
   redrawUserLines();
 });
 
@@ -3011,37 +2921,7 @@ async function callHafasBatched(reqs, batchSize = 30) {
   return allRes;
 }
 
-function getRouteTravelVectorNearClosure(poly, closurePoly, refLat) {
-  if (!Array.isArray(poly) || poly.length < 2) return null;
-  const target = Array.isArray(closurePoly) && closurePoly.length ? closurePoly : [[state.lat, state.lon]];
-  const segs = [];
-  let minSegD = Infinity;
-  for (let i = 0; i < poly.length - 1; i++) {
-    const a = poly[i];
-    const b = poly[i + 1];
-    const d = minDistToTarget([a, b], target, refLat);
-    if (d < minSegD) minSegD = d;
-    if (d <= 60) {
-      const [ax, ay] = toMetersXY(a[0], a[1], refLat);
-      const [bx, by] = toMetersXY(b[0], b[1], refLat);
-      segs.push({ d, dx: bx - ax, dy: by - ay });
-    }
-  }
-  if (!segs.length) return null;
-  const closeSegs = segs.filter((s) => s.d <= 30);
-  const chosen = closeSegs.length ? closeSegs : segs.filter((s) => s.d <= minSegD + 20);
-  let sumX = 0;
-  let sumY = 0;
-  for (const s of chosen) {
-    sumX += s.dx;
-    sumY += s.dy;
-  }
-  const len = Math.hypot(sumX, sumY);
-  if (len < 3) return null;
-  return [sumX / len, sumY / len];
-}
-
-async function checkRoutesDirect({ lat, lon, radius, closedSegment, extraClosedSegments = [], detourSegments, oneWayAllowedDir = '' }) {
+async function checkRoutesDirect({ lat, lon, radius, closedSegment, extraClosedSegments = [], detourSegments }) {
   const locData = await callHafasDirect([
     {
       meth: 'LocGeoPos',
@@ -3112,39 +2992,14 @@ async function checkRoutesDirect({ lat, lon, radius, closedSegment, extraClosedS
       const localPoly = snappedNear.filter(([lt, ln]) => Math.hypot(...toMetersXY(lt - lat, ln - lon, lat)) < 4200);
       const polyForCheck = snappedNear.length ? snappedNear : fullPoly;
       const minDistClosure = Math.min(...preparedClosures.map((c) => minDistToTarget(polyForCheck, c.full, lat)));
-      let minDistCore = Infinity;
-      let hitClosure = preparedClosures[0];
-      for (const c of preparedClosures) {
-        const d = minDistToTarget(polyForCheck, c.core, lat);
-        if (d < minDistCore) {
-          minDistCore = d;
-          hitClosure = c;
-        }
-      }
+      const minDistCore = Math.min(...preparedClosures.map((c) => minDistToTarget(polyForCheck, c.core, lat)));
       const minDistDetour = detourSegments.length ? minDistToTarget(polyForCheck, detourSegments[0], lat) : null;
       const isDirect = hasClosureLine ? minDistCore <= 18 : minDistClosure <= 25;
-      let impact = isDirect ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
-      let oneWayStatus = null;
-      const allowDir = normalizeOneWayDir(oneWayAllowedDir);
-      if (isDirect && allowDir) {
-        const allowVec = compassToVec(allowDir);
-        const targetPoly = hitClosure.full.length ? hitClosure.full : [[lat, lon]];
-        const travelVec = getRouteTravelVectorNearClosure(polyForCheck, targetPoly, lat);
-        if (allowVec && travelVec) {
-          const dot = travelVec[0] * allowVec[0] + travelVec[1] * allowVec[1];
-          if (dot > 0.25) {
-            impact = 'indirect';
-            oneWayStatus = 'with';
-          } else if (dot < -0.25) {
-            impact = 'direct';
-            oneWayStatus = 'against';
-          }
-        }
-      }
+      const impact = isDirect ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
       const stopNames = (res.res?.journey?.stopL || []).map((s) => locs[s.locX]?.name).filter(Boolean);
       const depObj = {};
       for (const [k, v] of r.departures) depObj[k] = [...v].sort();
-      return { lineName: r.lineName, dirTxt: r.dirTxt, impact, oneWayStatus, minDistClosure, minDistDetour, contextStops: stopNames.slice(0, 8), departures: depObj, localPoly };
+      return { lineName: r.lineName, dirTxt: r.dirTxt, impact, minDistClosure, minDistDetour, contextStops: stopNames.slice(0, 8), departures: depObj, localPoly };
     })
   );
   const order = { direct: 0, indirect: 1, unaffected: 2 };
@@ -3172,7 +3027,6 @@ $('btn-check').addEventListener('click', async () => {
       closedSegment: state.closurePts,
       extraClosedSegments: state.extraClosureSegments,
       detourSegments: state.detourPts.length ? [state.detourPts] : [],
-      oneWayAllowedDir: state.oneWayAllowedDir || null,
     };
 
     let data;
@@ -3220,15 +3074,6 @@ function renderResults(data) {
 
   const colors = { direct: '#9333ea', indirect: '#d97706', unaffected: '#15803d' };
   const labels = { direct: 'Direkte berørt', indirect: 'Indirekte / nærhed', unaffected: 'Ikke berørt' };
-  const formatBadgeText = (r) => {
-    if (r.oneWayStatus === 'against') return `Direkte · mod ensretning (${r.minDistClosure} m)`;
-    if (r.oneWayStatus === 'with') return `Med ensretning (${r.minDistClosure} m)`;
-    return `${labels[r.impact]} (${r.minDistClosure} m)`;
-  };
-  const formatPopupStatus = (r) => {
-    const suffix = r.oneWayStatus === 'against' ? ' (mod ensretning)' : r.oneWayStatus === 'with' ? ' (med ensretning)' : '';
-    return `${labels[r.impact]}${suffix} (${r.minDistClosure} m)`;
-  };
 
   const routeLayers = [];
   const quickChips = [];
@@ -3279,7 +3124,7 @@ function renderResults(data) {
         })
           .addTo(layerRouteHighlight)
           .bindPopup(
-            `<b>${entry.route.lineName}</b> → ${entry.route.dirTxt}<br/>Status: ${formatPopupStatus(entry.route)}`,
+            `<b>${entry.route.lineName}</b> → ${entry.route.dirTxt}<br/>Status: ${labels[entry.route.impact]} (${entry.route.minDistClosure} m)`,
             { autoPan: false }
           );
         topPoly.on('click', () => applyRouteHighlight(entry.route, false));
@@ -3309,7 +3154,7 @@ function renderResults(data) {
         opacity: r.impact === 'unaffected' ? 0.45 : 0.85,
       })
         .addTo(layerRoutes)
-        .bindPopup(`<b>${r.lineName}</b> → ${r.dirTxt}<br/>Status: ${formatPopupStatus(r)}`);
+        .bindPopup(`<b>${r.lineName}</b> → ${r.dirTxt}<br/>Status: ${labels[r.impact]} (${r.minDistClosure} m)`);
       poly.on('click', () => applyRouteHighlight(r, false));
       routeLayers.push({ route: r, poly, item: null });
     }
@@ -3398,7 +3243,7 @@ function renderResults(data) {
     item.innerHTML = `
       <div class="route-top">
         <span class="route-name">${r.lineName} → ${r.dirTxt}</span>
-        <span class="badge ${r.impact}">${formatBadgeText(r)}</span>
+        <span class="badge ${r.impact}">${labels[r.impact]} (${r.minDistClosure} m)</span>
       </div>
       <div class="route-stops">${r.contextStops.join(' → ')}</div>
       ${depsHtml ? `<div class="route-deps">${depsHtml}</div>` : ''}
@@ -3424,17 +3269,14 @@ $('btn-copy-report').addEventListener('click', async () => {
   if (!state.lastResult) return;
   const labels = { direct: 'DIREKTE BERØRT', indirect: 'INDIREKTE / NÆR', unaffected: 'IKKE BERØRT' };
   const extraInfo = $('extra-info-input')?.value.trim() || '';
-  const owLabel = state.oneWayAllowedDir ? ONEWAY_LABELS[state.oneWayAllowedDir] : '';
   const lines = [
     `Vejarbejde rutetjek (${state.lat.toFixed(6)}, ${state.lon.toFixed(6)})`,
     state.aiInfo?.closedDescription ? `Spærring: ${state.aiInfo.closedDescription}` : '',
-    owLabel ? `Ensretning: Tilladt mod ${owLabel}` : '',
     extraInfo ? `Yderligere info: ${extraInfo}` : '',
     '',
-    ...state.lastResult.routes.map((r) => {
-      const owNote = r.oneWayStatus === 'against' ? ' [mod ensretning]' : r.oneWayStatus === 'with' ? ' [med ensretning]' : '';
-      return `- [${labels[r.impact]}] ${r.lineName} → ${r.dirTxt}${owNote} (afstand: ${r.minDistClosure} m)`;
-    }),
+    ...state.lastResult.routes.map(
+      (r) => `- [${labels[r.impact]}] ${r.lineName} → ${r.dirTxt} (afstand: ${r.minDistClosure} m)`
+    ),
   ].filter((x) => x !== null);
   await navigator.clipboard.writeText(lines.join('\n'));
   setStatus('Rapport kopieret til udklipsholder.');
