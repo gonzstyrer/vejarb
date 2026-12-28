@@ -1953,7 +1953,11 @@ function renderResults(data) {
     list.appendChild(item);
   });
 
-  $('results-card').classList.remove('hidden');
+  const resultsCard = $('results-card');
+  resultsCard.classList.remove('hidden');
+  requestAnimationFrame(() => {
+    resultsCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
 }
 
 // Copy report
