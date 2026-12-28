@@ -746,9 +746,17 @@ textarea {
 /* KPI Summary & Results */
 .results-summary {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
+  align-items: start;
   margin-bottom: 14px;
+}
+
+.summary-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
 }
 
 .summary-pill {
@@ -780,6 +788,73 @@ textarea {
   background: var(--green-bg);
   border-color: var(--green-border);
   color: var(--green);
+}
+
+.quick-routes-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.quick-routes-col.direct { border-color: var(--red-border); }
+.quick-routes-col.indirect { border-color: var(--yellow-border); }
+.quick-routes-col.unaffected { border-color: var(--green-border); }
+
+.quick-route-chip {
+  width: 100%;
+  padding: 5px 6px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 0.76rem;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: filter 0.14s, transform 0.12s, box-shadow 0.14s, border-color 0.14s;
+}
+.quick-route-chip:hover {
+  filter: brightness(0.95);
+  transform: translateY(-1px);
+}
+.quick-route-chip:active {
+  transform: translateY(0);
+}
+.quick-route-chip.direct {
+  background: var(--red-bg);
+  border-color: var(--red-border);
+  color: var(--red);
+}
+.quick-route-chip.indirect {
+  background: var(--yellow-bg);
+  border-color: var(--yellow-border);
+  color: var(--yellow);
+}
+.quick-route-chip.unaffected {
+  background: var(--green-bg);
+  border-color: var(--green-border);
+  color: var(--green);
+  font-weight: 600;
+}
+.quick-route-chip.selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px light-dark(rgba(37, 99, 235, 0.24), rgba(245, 183, 0, 0.34));
+}
+
+.quick-route-empty {
+  display: block;
+  text-align: center;
+  font-size: 0.76rem;
+  color: var(--muted);
+  padding: 4px 0;
+  user-select: none;
 }
 
 .results-list {

@@ -1786,6 +1786,8 @@ function renderResults(data) {
   const labels = { direct: 'Direkte berørt', indirect: 'Indirekte / nærhed', unaffected: 'Ikke berørt' };
 
   const routeLayers = [];
+  const quickChips = [];
+  const routeItems = new Map();
   let selectedRoute = null;
 
   function applyRouteHighlight(targetRoute, fitMap = true) {
@@ -1795,6 +1797,13 @@ function renderResults(data) {
     } else {
       selectedRoute = targetRoute;
     }
+
+    quickChips.forEach(({ chip, impact, lineName }) => {
+      const isChipSel = Boolean(
+        selectedRoute && selectedRoute.impact === impact && selectedRoute.lineName === lineName
+      );
+      chip.classList.toggle('selected', isChipSel);
+    });
 
     routeLayers.forEach((entry) => {
       const isSel = selectedRoute === entry.route;
@@ -1852,13 +1861,74 @@ function renderResults(data) {
   });
 
   const counts = { direct: 0, indirect: 0, unaffected: 0 };
-  data.routes.forEach((r) => counts[r.impact]++);
+  const uniqueLines = { direct: new Set(), indirect: new Set(), unaffected: new Set() };
+  data.routes.forEach((r) => {
+    counts[r.impact]++;
+    if (r.lineName) uniqueLines[r.impact].add(r.lineName);
+  });
 
-  $('results-summary').innerHTML = `
-    <div class="summary-pill direct"><strong>${counts.direct}</strong>Direkte berørt</div>
-    <div class="summary-pill indirect"><strong>${counts.indirect}</strong>Indirekte / nær</div>
-    <div class="summary-pill unaffected"><strong>${counts.unaffected}</strong>Ikke berørt</div>
-  `;
+  const summaryEl = $('results-summary');
+  summaryEl.innerHTML = '';
+
+  const categories = [
+    { key: 'direct', title: 'Direkte berørt' },
+    { key: 'indirect', title: 'Indirekte / nær' },
+    { key: 'unaffected', title: 'Ikke berørt' },
+  ];
+
+  categories.forEach(({ key, title }) => {
+    const col = document.createElement('div');
+    col.className = 'summary-col';
+
+    const pill = document.createElement('div');
+    pill.className = `summary-pill ${key}`;
+    const num = document.createElement('strong');
+    num.textContent = String(counts[key]);
+    pill.appendChild(num);
+    pill.appendChild(document.createTextNode(title));
+    col.appendChild(pill);
+
+    const colBox = document.createElement('div');
+    colBox.className = `quick-routes-col ${key}`;
+    const sortedLines = [...uniqueLines[key]].sort((a, b) =>
+      a.localeCompare(b, 'da', { numeric: true, sensitivity: 'base' })
+    );
+
+    if (!sortedLines.length) {
+      const empty = document.createElement('span');
+      empty.className = 'quick-route-empty';
+      empty.textContent = '—';
+      colBox.appendChild(empty);
+    } else {
+      sortedLines.forEach((lineName) => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = `quick-route-chip ${key}`;
+        chip.textContent = lineName;
+        chip.title = `Vis ${lineName} på kortet`;
+        chip.addEventListener('click', () => {
+          const matchingRoutes = data.routes.filter(
+            (r) => r.impact === key && r.lineName === lineName
+          );
+          if (!matchingRoutes.length) return;
+          const targetRoute = matchingRoutes[0];
+          const layerMatch = routeLayers.find((x) => x.route === targetRoute);
+          const itemEl = routeItems.get(targetRoute);
+          if (layerMatch) {
+            applyRouteHighlight(targetRoute, true);
+          }
+          if (itemEl) {
+            itemEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+        });
+        quickChips.push({ chip, impact: key, lineName });
+        colBox.appendChild(chip);
+      });
+    }
+
+    col.appendChild(colBox);
+    summaryEl.appendChild(col);
+  });
 
   const list = $('results-list');
   list.innerHTML = '';
@@ -1882,6 +1952,7 @@ function renderResults(data) {
       <div class="route-stops">${r.contextStops.join(' → ')}</div>
       ${depsHtml ? `<div class="route-deps">${depsHtml}</div>` : ''}
     `;
+    routeItems.set(r, item);
     const match = routeLayers.find((x) => x.route === r);
     if (match) match.item = item;
     item.addEventListener('click', () => {
