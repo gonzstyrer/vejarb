@@ -2310,10 +2310,16 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
             [latLngPts[latLngPts.length - 1].lat, latLngPts[latLngPts.length - 1].lon],
             refLat
           );
-          if (p0Proj.perpDist <= 35 && p0Proj.distAlong > 8 && p0Proj.distAlong < totalLen * 0.45) {
+          if (p0Proj.perpDist <= 35 && p1Proj.perpDist <= 35) {
+            const minD = Math.min(p0Proj.distAlong, p1Proj.distAlong);
+            const maxD = Math.max(p0Proj.distAlong, p1Proj.distAlong);
+            if (maxD - minD >= 12) {
+              dStart = minD;
+              dEnd = maxD;
+            }
+          } else if (p0Proj.perpDist <= 35 && p0Proj.distAlong > 8 && p0Proj.distAlong < totalLen - 12) {
             dStart = p0Proj.distAlong;
-          }
-          if (p1Proj.perpDist <= 35 && p1Proj.distAlong > totalLen * 0.55 && p1Proj.distAlong < totalLen - 8) {
+          } else if (p1Proj.perpDist <= 35 && p1Proj.distAlong > 12 && p1Proj.distAlong < totalLen - 8) {
             dEnd = p1Proj.distAlong;
           }
         }
