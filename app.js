@@ -22,6 +22,8 @@ const state = {
   pdfPage: null,
   cropBase64: null,
   cropMime: null,
+  autoCropBase64: null,
+  autoCropMime: null,
   extractedText: '',
   fileName: '',
   currentAddress: '',
@@ -1436,6 +1438,201 @@ function arrayBufferToBase64(buf) {
   return btoa(bin);
 }
 
+function trimCanvasWhiteMargins(srcCanvas) {
+  try {
+    const w = srcCanvas.width;
+    const h = srcCanvas.height;
+    if (w < 64 || h < 64) return srcCanvas;
+    const ctx = srcCanvas.getContext('2d', { willReadFrequently: true });
+    const data = ctx.getImageData(0, 0, w, h).data;
+    const step = 4;
+    let minX = w, maxX = 0, minY = h, maxY = 0;
+    for (let y = 0; y < h; y += step) {
+      const rowOff = y * w * 4;
+      for (let x = 0; x < w; x += step) {
+        const i = rowOff + x * 4;
+        if (data[i] < 245 || data[i + 1] < 245 || data[i + 2] < 245) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX <= minX || maxY <= minY) return srcCanvas;
+    const pad = 16;
+    const cx = Math.max(0, minX - pad);
+    const cy = Math.max(0, minY - pad);
+    const cw = Math.min(w - cx, maxX - cx + pad + step);
+    const ch = Math.min(h - cy, maxY - cy + pad + step);
+    if (cw >= w * 0.94 && ch >= h * 0.94) return srcCanvas;
+    const out = document.createElement('canvas');
+    out.width = cw;
+    out.height = ch;
+    out.getContext('2d').drawImage(srcCanvas, cx, cy, cw, ch, 0, 0, cw, ch);
+    return out;
+  } catch {
+    return srcCanvas;
+  }
+}
+
+function detectRedSignCluster(srcCanvas) {
+  try {
+    const sw = srcCanvas.width;
+    const sh = srcCanvas.height;
+    if (sw < 120 || sh < 120) return null;
+    const maxDim = 900;
+    const scale = Math.min(1, maxDim / Math.max(sw, sh));
+    const w = Math.max(1, Math.round(sw * scale));
+    const h = Math.max(1, Math.round(sh * scale));
+    const work = document.createElement('canvas');
+    work.width = w;
+    work.height = h;
+    const wctx = work.getContext('2d', { willReadFrequently: true });
+    wctx.drawImage(srcCanvas, 0, 0, w, h);
+    const data = wctx.getImageData(0, 0, w, h).data;
+
+    const G = 30;
+    const counts = new Uint16Array(G * G);
+    const xMin = Math.floor(w * 0.03);
+    const xMax = Math.ceil(w * 0.97);
+    const yMin = Math.floor(h * 0.03);
+    const yMax = Math.ceil(h * 0.97);
+
+    for (let y = yMin; y < yMax; y++) {
+      const gy = Math.min(G - 1, Math.floor((y / h) * G));
+      const rowOff = y * w * 4;
+      for (let x = xMin; x < xMax; x++) {
+        const i = rowOff + x * 4;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        if (r >= 165 && r - g >= 55 && r - b >= 55 && g <= 135 && b <= 135) {
+          const gx = Math.min(G - 1, Math.floor((x / w) * G));
+          counts[gy * G + gx]++;
+        }
+      }
+    }
+
+    const active = [];
+    for (let gy = 0; gy < G; gy++) {
+      for (let gx = 0; gx < G; gx++) {
+        const c = counts[gy * G + gx];
+        if (c >= 3) active.push({ gx, gy, c });
+      }
+    }
+    if (!active.length) return null;
+
+    // Filter out isolated corner logos (> 10 grid cells from any other red sign cell) when we have a real cluster
+    let kept = active;
+    if (active.length >= 3) {
+      const clustered = active.filter((a) =>
+        active.some((b) => b !== a && Math.hypot(a.gx - b.gx, a.gy - b.gy) <= 10)
+      );
+      if (clustered.length >= 2) kept = clustered;
+    }
+
+    let minGx = G, maxGx = 0, minGy = G, maxGy = 0;
+    for (const p of kept) {
+      if (p.gx < minGx) minGx = p.gx;
+      if (p.gx > maxGx) maxGx = p.gx;
+      if (p.gy < minGy) minGy = p.gy;
+      if (p.gy > maxGy) maxGy = p.gy;
+    }
+
+    let x0 = minGx / G;
+    let x1 = (maxGx + 1) / G;
+    let y0 = minGy / G;
+    let y1 = (maxGy + 1) / G;
+
+    const rawW = x1 - x0;
+    const rawH = y1 - y0;
+    const padX = Math.max(0.09, rawW * 0.3);
+    const padY = Math.max(0.09, rawH * 0.3);
+    x0 = Math.max(0, x0 - padX);
+    x1 = Math.min(1, x1 + padX);
+    y0 = Math.max(0, y0 - padY);
+    y1 = Math.min(1, y1 + padY);
+
+    const minBox = 0.24;
+    if (x1 - x0 < minBox) {
+      const mid = (x0 + x1) / 2;
+      x0 = Math.max(0, mid - minBox / 2);
+      x1 = Math.min(1, x0 + minBox);
+    }
+    if (y1 - y0 < minBox) {
+      const mid = (y0 + y1) / 2;
+      y0 = Math.max(0, mid - minBox / 2);
+      y1 = Math.min(1, y0 + minBox);
+    }
+
+    const nw = x1 - x0;
+    const nh = y1 - y0;
+    const area = nw * nh;
+    if (area < 0.04 || area > 0.72) return null;
+    return { nx: x0, ny: y0, nw, nh };
+  } catch {
+    return null;
+  }
+}
+
+async function generateAutoCropForPdf(pdfPage, fullCanvas) {
+  const sel = detectRedSignCluster(fullCanvas);
+  if (!sel) return null;
+  try {
+    const baseVp = pdfPage.getViewport({ scale: 1 });
+    const cropBaseW = sel.nw * baseVp.width;
+    const cropBaseH = sel.nh * baseVp.height;
+    const scale = Math.max(2.5, Math.min(6, 1800 / Math.max(cropBaseW, cropBaseH, 1)));
+    const fullVp = pdfPage.getViewport({ scale });
+    const outW = Math.max(1, Math.round(sel.nw * fullVp.width));
+    const outH = Math.max(1, Math.round(sel.nh * fullVp.height));
+    const offsetX = -Math.round(sel.nx * fullVp.width);
+    const offsetY = -Math.round(sel.ny * fullVp.height);
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    await pdfPage.render({
+      canvasContext: ctx,
+      viewport: fullVp,
+      transform: [1, 0, 0, 1, offsetX, offsetY],
+    }).promise;
+    return { base64: canvas.toDataURL('image/jpeg', 0.92).split(',')[1], mime: 'image/jpeg' };
+  } catch {
+    return null;
+  }
+}
+
+async function generateAutoCropForImage(dataUrl) {
+  try {
+    const img = new Image();
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      img.src = dataUrl;
+    });
+    const fullCanvas = document.createElement('canvas');
+    fullCanvas.width = img.naturalWidth;
+    fullCanvas.height = img.naturalHeight;
+    fullCanvas.getContext('2d').drawImage(img, 0, 0);
+    const sel = detectRedSignCluster(fullCanvas);
+    if (!sel) return null;
+    const sx = Math.round(sel.nx * img.naturalWidth);
+    const sy = Math.round(sel.ny * img.naturalHeight);
+    const sw = Math.max(1, Math.round(sel.nw * img.naturalWidth));
+    const sh = Math.max(1, Math.round(sel.nh * img.naturalHeight));
+    const targetScale = Math.min(2, 1800 / Math.max(sw, sh, 1));
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(sw * targetScale));
+    out.height = Math.max(1, Math.round(sh * targetScale));
+    out.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, out.width, out.height);
+    return { base64: out.toDataURL('image/jpeg', 0.92).split(',')[1], mime: 'image/jpeg' };
+  } catch {
+    return null;
+  }
+}
+
 // Handle PDF or image upload
 async function handleFile(file) {
   if (!file) return;
@@ -1451,6 +1648,8 @@ async function handleFile(file) {
   state.previewDataUrl = null;
   state.cropBase64 = null;
   state.cropMime = null;
+  state.autoCropBase64 = null;
+  state.autoCropMime = null;
   state.aiInfo = null;
   state.closurePts = [];
   state.extraClosureSegments = [];
@@ -1463,26 +1662,35 @@ async function handleFile(file) {
       const pdfjs = await import(PDFJS_CDN);
       pdfjs.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
       const buf = await file.arrayBuffer();
-      const pdfBase64 = buf.byteLength <= 4 * 1024 * 1024 ? arrayBufferToBase64(buf) : null;
       const pdf = await pdfjs.getDocument({ data: buf }).promise;
       const page = await pdf.getPage(1);
       const baseVp = page.getViewport({ scale: 1 });
-      const scale = Math.min(2.0, 2600 / Math.max(baseVp.width, baseVp.height, 1));
+      const scale = Math.min(3.5, 2800 / Math.max(baseVp.width, baseVp.height, 1));
       const viewport = page.getViewport({ scale });
       const canvas = document.createElement('canvas');
       canvas.width = viewport.width;
       canvas.height = viewport.height;
-      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-      $('plan-preview-img').src = dataUrl;
-      state.previewDataUrl = dataUrl;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      const previewUrl = canvas.toDataURL('image/jpeg', 0.9);
+      $('plan-preview-img').src = previewUrl;
+      state.previewDataUrl = previewUrl;
       state.pdfPage = page;
-      if (pdfBase64) {
-        state.imageBase64 = pdfBase64;
-        state.imageMime = 'application/pdf';
-      } else {
-        state.imageBase64 = dataUrl.split(',')[1];
-        state.imageMime = 'image/jpeg';
+
+      // Always send sharp, margin-trimmed rendered image instead of raw application/pdf
+      // (Gemini internally rasterizes raw PDF pages at low resolution, blurring small O45 signs)
+      const trimmedCanvas = trimCanvasWhiteMargins(canvas);
+      const aiUrl = trimmedCanvas === canvas ? previewUrl : trimmedCanvas.toDataURL('image/jpeg', 0.92);
+      state.imageBase64 = aiUrl.split(',')[1];
+      state.imageMime = 'image/jpeg';
+
+      // Automatically build a crisp high-res close-up around red sign clusters (O45/C21)
+      const autoCrop = await generateAutoCropForPdf(page, canvas);
+      if (autoCrop) {
+        state.autoCropBase64 = autoCrop.base64;
+        state.autoCropMime = autoCrop.mime;
       }
 
       const textContent = await page.getTextContent();
@@ -1513,6 +1721,11 @@ async function handleFile(file) {
       };
       reader.readAsDataURL(file);
     });
+    const autoCrop = await generateAutoCropForImage(state.previewDataUrl);
+    if (autoCrop) {
+      state.autoCropBase64 = autoCrop.base64;
+      state.autoCropMime = autoCrop.mime;
+    }
   }
 
   // Show AI analysis button if a key is available (user can fill in extra info first)
@@ -1560,6 +1773,8 @@ async function runAiAnalysis(localKey) {
     .filter(Boolean)
     .join('\n');
   try {
+    const effCropBase64 = state.cropBase64 || state.autoCropBase64;
+    const effCropMime = state.cropBase64 ? state.cropMime : state.autoCropMime;
     let info;
     if (state.hasServerApi) {
       const resp = await fetch('/api/analyze-plan', {
@@ -1571,8 +1786,8 @@ async function runAiAnalysis(localKey) {
         body: JSON.stringify({
           imageBase64: state.imageBase64,
           mimeType: state.imageMime,
-          cropBase64: state.cropBase64,
-          cropMime: state.cropMime,
+          cropBase64: effCropBase64,
+          cropMime: effCropMime,
           extractedText: combinedText,
         }),
       });
@@ -1585,10 +1800,10 @@ async function runAiAnalysis(localKey) {
         state.imageMime,
         combinedText,
         (model) => {
-          aiBox.textContent = `🤖 Analyserer skilteplan med ${model}${state.cropBase64 ? ' (inkl. nærbillede)' : ''}...`;
+          aiBox.textContent = `🤖 Analyserer skilteplan med ${model}${effCropBase64 ? ' (inkl. nærbillede)' : ''}...`;
         },
-        state.cropBase64,
-        state.cropMime
+        effCropBase64,
+        effCropMime
       );
     }
 
@@ -2188,12 +2403,13 @@ function buildVisualGroundPrompt(hasCrop, info, junctions = []) {
 ${junctionBlock}
 OPGAVE:
 1. Tjek om skilteplanen og OpenStreetMap-kortet viser samme område ("mapMatches": true/false).
-2. Find HVER ENESTE fysiske spærring på skilteplanen: rød/hvide O45-spærrebomme (også små bomme med gule lys/prikker eller C21-skilte i den fjerne ende af hovedgaden!), røde afspærringsstreger hen over en vej, eller rundt sort/hvidt vejarbejder-ikon (på NT-kort sidder spærringen på den mørkegrå busrute-streg, IKKE på den røde stiplede omkørsel!).
+2. Find HVER ENESTE fysiske spærring på skilteplanen: rød/hvide O45-spærrebomme (også små bomme med gule lys/prikker eller C21-skilte i den fjerne ende af hovedgaden — tjek NØJE i nærbilledet Billede 2 ved rundkørsler og ved siden af gule omkørselspile, så en lille rød/hvid O45-bom på hovedgaden IKKE forveksles med et rent omkørselsskilt!), røde afspærringsstreger hen over en vej, eller rundt sort/hvidt vejarbejder-ikon (på NT-kort sidder spærringen på den mørkegrå busrute-streg, IKKE på den røde stiplede omkørsel!).
    - IGNORÉR blå L11/L12 "blind vej"-skilte og gule/grønne/røde stiplede omkørsler — de markerer IKKE selve spærringen!
 3. Tjek om SAMTLIGE O45-bomme på skilteplanen ligger synligt inden for OpenStreetMap-kortet:
    - Hvis en eller flere O45-bomme (fx i den anden ende af en lang hovedgade) ligger UDEN FOR kanten af OpenStreetMap-kortet, MÅ DU IKKE tvinge dem ind på forkerte kryds! Sæt da "needsWiderMap": true og "shiftDirection" til den retning der mangler ("north"|"south"|"east"|"west"|"northeast"|"northwest"|"southeast"|"southwest"); ellers "needsWiderMap": false og "shiftDirection": null.
 4. Match hver O45-bom / spærring NØJAGTIGT over på OpenStreetMap-kortet (sammenlign husnumre, bygninger, rundkørsler, sideveje, søer, kirker og krydsnumre) og aflæs dens nøjagtige (x, y) i 0..1000 i "o45Markers".
 5. Angiv alle fysisk SPÆRREDE vejstrækninger i "closedSegments":
+   - INGEN FALSKE BAGVEJS-LØKKER: Forbind ALDRIG to sidevejs-bomme (fx en bom på Kattedamsvej lige øst for Østergade og en bom på Torveallé lige øst for Østergade) ad en parallel bagvej/sidegade (fx Torveallé eller Mortensgade), medmindre der faktisk er spærret langs selve bagvejen! En O45-bom lige ved en sidevejs udmunding i den spærrede hovedgade spærrer kun selve indkørslen (en kort sidegren på 15-35 m fra hovedgadekrydset), IKKE hele sidevejen rundt til næste vej. Forbind derimod HOVEDGADEN hele vejen fra nord-/vest-endens O45-bom til syd-/øst-endens O45-bom!
    - VIGTIG REGEL OM "startNode" OG "endNode": Udfyld KUN "startNode" eller "endNode" med et kryds-ID (#), hvis O45-bommen for DEN ende faktisk står LIGE VED dét kryds (inden for ~25 m)!
      * Hvis en O45-bom står MIDT PÅ VEJEN mellem to kryds (fx på en etape ud for et bestemt husnummer som nr. 20 eller nr. 32/36, langt fra nærmeste kryds), SKAL den ende have "startNode": null (eller "endNode": null), og dens præcise [x, y] aflæst fra husnumrene på OpenStreetMap-kortet SKAL stå i "points" (stræk ALDRIG stregen helt ud til et kryds hvor der kun er L11 blind vej!).
      * Når en ende ER ved et kryds (#): sæt "startOpen": true (eller "endOpen": true) hvis selve krydset er ÅBENT for trafik/omkørsel (fx O45-bom lige før en åben hovedvej eller krydsende vej); sæt false hvis selve krydset er fysisk spærret.
@@ -2448,7 +2664,9 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
 }
 
 async function callGeminiVisualGround(apiKey, osmGrid, info, onProgress) {
-  const prompt = buildVisualGroundPrompt(Boolean(state.cropBase64), info, osmGrid.junctions);
+  const effCropBase64 = state.cropBase64 || state.autoCropBase64;
+  const effCropMime = state.cropBase64 ? state.cropMime : state.autoCropMime;
+  const prompt = buildVisualGroundPrompt(Boolean(effCropBase64), info, osmGrid.junctions);
   if (state.hasServerApi) {
     const resp = await fetch('/api/ground-plan', {
       method: 'POST',
@@ -2459,8 +2677,8 @@ async function callGeminiVisualGround(apiKey, osmGrid, info, onProgress) {
       body: JSON.stringify({
         imageBase64: state.imageBase64,
         mimeType: state.imageMime,
-        cropBase64: state.cropBase64,
-        cropMime: state.cropMime,
+        cropBase64: effCropBase64,
+        cropMime: effCropMime,
         osmBase64: osmGrid.base64,
         osmMime: osmGrid.mimeType,
         prompt,
@@ -2474,8 +2692,8 @@ async function callGeminiVisualGround(apiKey, osmGrid, info, onProgress) {
     { text: prompt },
     { inline_data: { mime_type: state.imageMime, data: state.imageBase64 } },
   ];
-  if (state.cropBase64) {
-    parts.push({ inline_data: { mime_type: state.cropMime || 'image/jpeg', data: state.cropBase64 } });
+  if (effCropBase64) {
+    parts.push({ inline_data: { mime_type: effCropMime || 'image/jpeg', data: effCropBase64 } });
   }
   parts.push({ inline_data: { mime_type: osmGrid.mimeType, data: osmGrid.base64 } });
 
@@ -2710,6 +2928,8 @@ $('btn-clear-file').addEventListener('click', (e) => {
   state.pdfPage = null;
   state.cropBase64 = null;
   state.cropMime = null;
+  state.autoCropBase64 = null;
+  state.autoCropMime = null;
   state.pdfCoords = null;
   state.closurePts = [];
   state.extraClosureSegments = [];
