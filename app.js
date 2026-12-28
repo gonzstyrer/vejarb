@@ -2133,7 +2133,7 @@ function buildVisualGroundPrompt(hasCrop, info, junctions = []) {
   const hintLine = hintParts.length ? `\nKontekst fra trin 1: ${hintParts.join(' | ')}` : '';
   const junctionBlock = junctions.length
     ? `\nNUMMEREREDE VEJKRYDS PÅ OPENSTREETMAP-KORTET (mørkeblå nummererede cirkler):\n${junctions
-        .map((j) => `#${j.id} (x=${Math.round(j.x)}, y=${Math.round(j.y)}): ${j.names.join(' & ') || 'Vejkryds'}`)
+        .map((j) => `#${j.id}: ${j.names.join(' & ') || 'Vejkryds'}`)
         .join('\n')}\n`
     : '';
   return `Du sammenligner to kort over det SAMME område i Danmark:
@@ -2144,12 +2144,11 @@ OPGAVE:
 1. Tjek om skilteplanen og OpenStreetMap-kortet viser samme område ("mapMatches": true/false).
 2. Find HVER ENESTE fysiske spærring på skilteplanen: rød/hvide O45-spærrebomme, røde afspærringsstreger hen over en vej, eller rundt sort/hvidt vejarbejder-ikon (på NT-kort sidder spærringen på den mørkegrå busrute-streg, IKKE på den røde stiplede omkørsel!).
    - IGNORÉR blå L11/L12 "blind vej"-skilte og gule/grønne/røde stiplede omkørsler — de markerer IKKE selve spærringen!
-3. Match hver O45-bom / spærring NØJAGTIGT over på OpenStreetMap-kortet (sammenlign rundkørsler, sideveje, bygninger, husnumre, søer, kirker og krydsnumre) og aflæs:
-   - Nøjagtige (x, y) i 0..1000 på OpenStreetMap-kortet.
-   - Hvilke nummererede kryds (#) spærringen ligger ved eller imellem!
+3. Match hver O45-bom / spærring NØJAGTIGT over på OpenStreetMap-kortet (sammenlign husnumre, bygninger, rundkørsler, sideveje, søer, kirker og krydsnumre) og aflæs dens nøjagtige (x, y) i 0..1000 i "o45Markers".
 4. Angiv alle fysisk SPÆRREDE vejstrækninger i "closedSegments":
-   - HOVEDSTRÆKNING mellem to kryds: udfyld både "startNode" og "endNode" (kryds-ID fra listen ovenfor) SAMT "points" med de præcise [x, y]-punkter langs kørebanen!
-     * Sæt "startOpen": true hvis selve krydset ved startNode er ÅBENT for trafik/omkørsel (fx når O45-bommen står lige INDE på strækningen efter krydset, fx øst for Enghavevej eller vest for Rådhus Allé/Møllegade/Gærumvej!). Sæt "startOpen": false hvis selve krydset er spærret. Samme for "endOpen".
+   - VIGTIG REGEL OM "startNode" OG "endNode": Udfyld KUN "startNode" eller "endNode" med et kryds-ID (#), hvis O45-bommen for DEN ende faktisk står LIGE VED dét kryds (inden for ~25 m)!
+     * Hvis en O45-bom står MIDT PÅ VEJEN mellem to kryds (fx på en etape ud for et bestemt husnummer som nr. 20 eller nr. 32/36, langt fra nærmeste kryds), SKAL den ende have "startNode": null (eller "endNode": null), og dens præcise [x, y] aflæst fra husnumrene på OpenStreetMap-kortet SKAL stå i "points" (stræk ALDRIG stregen helt ud til et kryds hvor der kun er L11 blind vej!).
+     * Når en ende ER ved et kryds (#): sæt "startOpen": true (eller "endOpen": true) hvis selve krydset er ÅBENT for trafik/omkørsel (fx O45-bom lige før en åben hovedvej eller krydsende vej); sæt false hvis selve krydset er fysisk spærret.
    - KORT SIDEGREN ud fra ét kryds (fx når en ekstra O45-bom står 15-40 m inde på en sidevej som Kammervej NORD for et kryds, eller starten af Søndergade SYDØST for en rundkørsel):
      * Sæt "startNode" til kryds-ID'et, lad "endNode" være null, udfyld det PRÆCISE "roadName" fra OpenStreetMap-kortet (forveksl fx ALDRIG en nordgående sidevej som Kammervej med en sydgående som Kirkestræde!), angiv kompasretning "direction" ("north"|"south"|"east"|"west"|"northeast"|"northwest"|"southeast"|"southwest"), "metersFromNode" (ca. afstand i meter fra krydset ud til O45-bommen, fx 20-40) samt "points": [[x_kryds, y_kryds], [x_o45, y_o45]].
      * Sæt "startOpen": true hvis selve hovedvejskrydset ved startNode er åbent (fx O45 på en sidevej før en åben hovedvej som Thomas Morilds Vej før Idræts Allé); sæt "startOpen": false hvis hovedvejen ved startNode også er spærret.${hintLine}
@@ -2323,6 +2322,25 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
             dEnd = p1Proj.distAlong;
           }
         }
+        // Safety net: if 2 o45Markers themselves lie inside a tighter sub-segment along routePts (e.g. stage closure), clip to them
+        if (Array.isArray(o45Markers) && o45Markers.length === 2) {
+          const mPts = o45Markers
+            .map((m) => ({ x: Number(m?.x), y: Number(m?.y) }))
+            .filter((m) => Number.isFinite(m.x) && Number.isFinite(m.y) && m.x >= 5 && m.x <= 995 && m.y >= 5 && m.y <= 995)
+            .map((m) => gridXYToLatLon(m.x, m.y, osmGrid.meta));
+          if (mPts.length === 2) {
+            const m0 = distanceAlongPolyToPoint(routePts, [mPts[0].lat, mPts[0].lon], refLat);
+            const m1 = distanceAlongPolyToPoint(routePts, [mPts[1].lat, mPts[1].lon], refLat);
+            if (m0.perpDist <= 30 && m1.perpDist <= 30) {
+              const mMin = Math.min(m0.distAlong, m1.distAlong);
+              const mMax = Math.max(m0.distAlong, m1.distAlong);
+              if (mMax - mMin >= 15 && mMax - mMin < dEnd - dStart - 20) {
+                dStart = mMin;
+                dEnd = mMax;
+              }
+            }
+          }
+        }
         // Guarantee open intersection clearance (>= 14 m inset) when marked open or described as before/side of junction
         const isStartOpen = Boolean(seg.startOpen) || labelSaysSideOfNode(startNode);
         const isEndOpen = Boolean(seg.endOpen) || labelSaysSideOfNode(endNode);
@@ -2330,6 +2348,26 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
         if (isEndOpen && totalLen > 32) dEnd = Math.min(dEnd, totalLen - 14);
         if (dEnd - dStart >= 10) {
           return slicePolyByDistance(routePts, dStart, dEnd, refLat);
+        }
+      }
+    }
+  }
+
+  // Case A2: One end at a numbered junction + other end mid-block (e.g. Blåsigvej mid-block -> #14 Holmegårdsvej)
+  if ((startNode && !endNode && !seg.direction && latLngPts.length >= 2) || (!startNode && endNode && latLngPts.length >= 2)) {
+    const anchorNode = startNode || endNode;
+    const anchorOpen = Boolean(startNode ? seg.startOpen : seg.endOpen) || labelSaysSideOfNode(anchorNode);
+    const pFirst = latLngPts[0];
+    const pLast = latLngPts[latLngPts.length - 1];
+    const midPt = distMeters(pFirst, anchorNode) >= distMeters(pLast, anchorNode) ? pFirst : pLast;
+    if (distMeters(midPt, anchorNode) >= 18) {
+      const routePts = await snapClosureLineToRoad([midPt, anchorNode], 4500);
+      if (routePts.length >= 2) {
+        const refLat = routePts[0][0];
+        const totalLen = polyLengthM(routePts, refLat);
+        const endTrim = anchorOpen && totalLen > 32 ? 14 : 0;
+        if (totalLen - endTrim >= 10) {
+          return slicePolyByDistance(routePts, 0, totalLen - endTrim, refLat);
         }
       }
     }
