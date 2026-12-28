@@ -427,7 +427,7 @@ Udtræk følgende som ren JSON (uden markdown-kodeblok):
   "notes": "vigtige detaljer om kryds der stadig er åbne eller lukkede"
 }
 VIGTIGT FOR NT-OMLÆGNINGSKORT (NT-logo / MapCentia), KRYDS & LANDEVEJE:
-- På almindelige kommunale skilteplaner: ignorér filnavn og tegningshoved for vejnavn — gader skifter ofte navn på hver side af en hovedvej (fx Lundevej vs. Fasanvej ved Barfredsvej). Tjek altid hvilke to tværveje spærringen ligger imellem ("betweenCrossStreets").
+- På almindelige kommunale skilteplaner: ignorér filnavn og tegningshoved for vejnavn — gader skifter ofte navn på hver side af en hovedvej (fx Lundevej vs. Fasanvej ved Barfredsvej). Tjek altid hvilke to tværveje spærringen ligger imellem ("betweenCrossStreets"), og tjek hvilken ende af en tværvej O45-bommen faktisk sidder i (følg hovedvejen ud til kanten af hele planen hvis et skilt delvist dækker vejnavnet, og genbrug aldrig en sidevejs navn langs hovedvejen).
 - På NT-kort: tal i små grå ruteskjolde (fx [158], [200], [81]) og tal forrest i filnavnet er BUSRUTENUMRE — de må ALDRIG bruges som husnummer! Den mørkegrå streg er busrutens normale rute; den røde stiplede streg er omkørslen. Pas på parallelle hovedveje.
 - Røde tværstreger hen over en vej (fx på Google Maps-omkørselskort) er også en fysisk spærring.
 - Hvis spærringen ligger på en lang landevej uden husnummer/sidevej lige ved spærringen, udfyld "relativeLocation": {"from": "kryds 1, postnr by", "to": "kryds 2, postnr by", "fraction": <visuelt målt forhold 0.05..0.95>, "sideRoadDir": "west"|"east"|"north"|"south"|null, "closureOffsetFromSideRoad": "north"|"south"|"east"|"west"|"at"|null} ud fra spærringens visuelle position på oversigtskortet + evt. sidevej/stikvej i nærbilledet (ellers null).${cropHint}
