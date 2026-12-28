@@ -2527,6 +2527,44 @@ dropzone.addEventListener('drop', (e) => {
   dropzone.classList.remove('dragover');
   handleFile(e.dataTransfer.files[0]);
 });
+
+function extractClipboardPlanFile(clipboardData) {
+  if (!clipboardData) return null;
+  const items = Array.from(clipboardData.items || []);
+  for (const item of items) {
+    if (item.kind === 'file' && (/^image\//i.test(item.type) || item.type === 'application/pdf')) {
+      const file = item.getAsFile();
+      if (file) return file;
+    }
+  }
+  const files = Array.from(clipboardData.files || []);
+  return files.find((f) => /^image\//i.test(f.type) || f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')) || null;
+}
+
+function handlePlanPaste(e) {
+  const file = extractClipboardPlanFile(e.clipboardData);
+  if (!file) return;
+  e.preventDefault();
+  let namedFile = file;
+  if (!file.name || /^image\.(png|jpe?g|webp|bmp)$/i.test(file.name)) {
+    const ext = (file.type?.split('/')[1] || 'png').replace('jpeg', 'jpg');
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    try {
+      namedFile = new File([file], `Indsat billede ${hh}-${mm}.${ext}`, { type: file.type || 'image/png' });
+    } catch {}
+  }
+  dropzone.classList.add('dragover');
+  setTimeout(() => dropzone.classList.remove('dragover'), 250);
+  handleFile(namedFile);
+}
+
+dropzone.addEventListener('paste', handlePlanPaste);
+document.addEventListener('paste', (e) => {
+  if (e.target === dropzone || dropzone.contains(e.target)) return;
+  handlePlanPaste(e);
+});
 $('btn-clear-file').addEventListener('click', (e) => {
   e.stopPropagation();
   $('file-input').value = '';
