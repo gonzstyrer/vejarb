@@ -2286,6 +2286,7 @@ async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta, preferredS
   // Keep merge distance tight (11 m) so nearby distinct cross-streets (e.g. Kattedamsvej vs Urmagerensvej 17.8 m apart)
   // never overwrite each other; roundabouts are already merged into one center node above.
   const mergeDistM = 11;
+  const maxJunctions = meta.zoom <= 16 ? 32 : 36;
   const junctions = [];
   for (const j of rawJunctions) {
     const existing = junctions.find((k) => {
@@ -2296,7 +2297,7 @@ async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta, preferredS
       j.names.forEach((n) => {
         if (!existing.names.includes(n)) existing.names.push(n);
       });
-    } else if (junctions.length < 40) {
+    } else if (junctions.length < maxJunctions) {
       junctions.push({
         id: 0,
         lat: Number(j.lat.toFixed(6)),
@@ -2334,6 +2335,45 @@ function loadImageWithTimeout(url, timeoutMs = 6000) {
     };
     img.src = url;
   });
+}
+
+function computeNonOverlappingBadgePositions(junctions, sizePx, radiusPx) {
+  const minDist = radiusPx * 2 + 4;
+  const pad = radiusPx + 4;
+  const items = junctions.map((j) => {
+    const ox = (j.x / 1000) * sizePx;
+    const oy = (j.y / 1000) * sizePx;
+    return { j, ox, oy, px: ox, py: oy };
+  });
+  for (let iter = 0; iter < 24; iter++) {
+    let moved = false;
+    for (let i = 0; i < items.length; i++) {
+      for (let k = i + 1; k < items.length; k++) {
+        const a = items[i];
+        const b = items[k];
+        let dx = b.px - a.px;
+        let dy = b.py - a.py;
+        let d = Math.hypot(dx, dy);
+        if (d < minDist) {
+          if (d < 0.01) {
+            dx = 1;
+            dy = 0;
+            d = 1;
+          }
+          const push = (minDist - d) * 0.54;
+          const ux = dx / d;
+          const uy = dy / d;
+          a.px = Math.max(pad, Math.min(sizePx - pad, a.px - ux * push));
+          a.py = Math.max(pad, Math.min(sizePx - pad, a.py - uy * push));
+          b.px = Math.max(pad, Math.min(sizePx - pad, b.px + ux * push));
+          b.py = Math.max(pad, Math.min(sizePx - pad, b.py + uy * push));
+          moved = true;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+  return items;
 }
 
 async function buildOsmGridReference(centerLat, centerLon, cfg, preferredStreets = []) {
@@ -2411,21 +2451,42 @@ async function buildOsmGridReference(centerLat, centerLon, cfg, preferredStreets
   }
   ctx.restore();
 
-  // Draw Set-of-Mark numbered junction badges directly onto the OSM map
+  // Draw Set-of-Mark numbered junction badges directly onto the OSM map (collision-free)
   if (graph.junctions.length) {
     ctx.save();
-    ctx.font = 'bold 13px "Plus Jakarta Sans", system-ui, sans-serif';
+    const r = zoom <= 16 ? 9.5 : sizePx >= 900 ? 11 : 9.5;
+    const fontSize = zoom <= 16 ? 11 : 12;
+    ctx.font = `bold ${fontSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    const r = sizePx >= 900 ? 12 : 10;
-    for (const j of graph.junctions) {
-      const px = (j.x / 1000) * sizePx;
-      const py = (j.y / 1000) * sizePx;
+    const positioned = computeNonOverlappingBadgePositions(graph.junctions, sizePx, r);
+
+    // First draw leader lines & exact junction dots for any badge nudged > 3.5 px away from its junction
+    for (const item of positioned) {
+      const shift = Math.hypot(item.px - item.ox, item.py - item.oy);
+      if (shift > 3.5) {
+        ctx.beginPath();
+        ctx.moveTo(item.ox, item.oy);
+        ctx.lineTo(item.px, item.py);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(30, 58, 138, 0.9)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(item.ox, item.oy, 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#1e3a8a';
+        ctx.fill();
+      }
+    }
+
+    for (const { j, px, py } of positioned) {
       ctx.beginPath();
       ctx.arc(px, py, r, 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(30, 58, 138, 0.92)';
       ctx.fill();
-      ctx.lineWidth = 2.4;
+      ctx.lineWidth = 2;
       ctx.strokeStyle = '#ffffff';
       ctx.stroke();
       ctx.fillStyle = '#ffffff';
@@ -2469,9 +2530,9 @@ ${junctionBlock}
 OPGAVE:
 1. Tjek om skilteplanen og OpenStreetMap-kortet viser samme område ("mapMatches": true/false).
 2. Find HVER ENESTE fysiske spærring på skilteplanen: rød/hvide O45-spærrebomme (også små bomme med gule lys/prikker eller C21-skilte i den fjerne ende af hovedgaden — tjek NØJE i nærbilledet Billede 2 ved rundkørsler og ved siden af gule omkørselspile, så en lille rød/hvid O45-bom på hovedgaden IKKE forveksles med et rent omkørselsskilt!), røde afspærringsstreger hen over en vej, eller rundt sort/hvidt vejarbejder-ikon (på NT-kort sidder spærringen på den mørkegrå busrute-streg, IKKE på den røde stiplede omkørsel!).
-   - IGNORÉR blå L11/L12 "blind vej"-skilte og gule/grønne/røde stiplede omkørsler — de markerer IKKE selve spærringen!
-3. Tjek om SAMTLIGE O45-bomme på skilteplanen ligger synligt inden for OpenStreetMap-kortet:
-   - Hvis en eller flere O45-bomme (fx i den anden ende af en lang hovedgade) ligger UDEN FOR kanten af OpenStreetMap-kortet, MÅ DU IKKE tvinge dem ind på forkerte kryds! Sæt da "needsWiderMap": true og "shiftDirection" til den retning der mangler ("north"|"south"|"east"|"west"|"northeast"|"northwest"|"southeast"|"southwest"); ellers "needsWiderMap": false og "shiftDirection": null.
+   - IGNORÉR blå L11/L12 "blind vej"-skilte og gule/grønne/røde stiplede omkørsler (fx gule O41/F14-skilte ude på sideveje som Bredgade/Aagade/Skolevej/Kattedamsvej) — de markerer IKKE selve spærringen!
+3. Tjek om SAMTLIGE fysiske O45-spærrebomme (IKKE gule omkørselsskilte!) ligger synligt inden for OpenStreetMap-kortet:
+   - KUN hvis en fysisk rød/hvid O45-bom ligger uden for kanten af OpenStreetMap-kortet, sæt "needsWiderMap": true og "shiftDirection" ("north"|"south"|"east"|"west"|"northeast"|"northwest"|"southeast"|"southwest"); ellers ALTID "needsWiderMap": false og "shiftDirection": null.
 4. Match hver O45-bom / spærring NØJAGTIGT over på OpenStreetMap-kortet (sammenlign husnumre, bygninger, rundkørsler, sideveje, søer, kirker og krydsnumre) og aflæs dens nøjagtige (x, y) i 0..1000 i "o45Markers".
 5. Angiv alle fysisk SPÆRREDE vejstrækninger i "closedSegments":
    - INGEN FALSKE BAGVEJS-LØKKER: Forbind ALDRIG to sidevejs-bomme (fx en bom på Kattedamsvej lige øst for Østergade og en bom på Torveallé lige øst for Østergade) ad en parallel bagvej/sidegade (fx Torveallé eller Mortensgade), medmindre der faktisk er spærret langs selve bagvejen! En O45-bom lige ved en sidevejs udmunding i den spærrede hovedgade spærrer kun selve indkørslen (en kort sidegren på 15-35 m fra hovedgadekrydset), IKKE hele sidevejen rundt til næste vej. Forbind derimod HOVEDGADEN hele vejen fra nord-/vest-endens O45-bom til syd-/øst-endens O45-bom!
@@ -2615,9 +2676,10 @@ function routeBetweenPtsOnOsmWays(pA, pB, ways, preferredRoadName = '') {
     if (nodes.length < 2 || geom.length < 2) continue;
     const hw = w.tags?.highway || '';
     const isService = hw === 'service';
+    const isRoundabout = w.tags?.junction === 'roundabout';
     const wNorm = normStreetName(w.tags?.name || '');
     const isPref = matchesPref(wNorm);
-    const mult = isService ? 4.0 : isPref ? 0.72 : 1.0;
+    const mult = isService ? 4.5 : isPref || isRoundabout ? 0.62 : prefNorms.length === 1 && wNorm ? 1.65 : 1.0;
 
     for (let i = 0; i < nodes.length; i++) {
       const nid = nodes[i];
@@ -2643,8 +2705,8 @@ function routeBetweenPtsOnOsmWays(pA, pB, ways, preferredRoadName = '') {
       const cost = Math.max(0.5, segM) * mult;
       if (!adj.has(u)) adj.set(u, []);
       if (!adj.has(v)) adj.set(v, []);
-      adj.get(u).push({ to: v, cost, segM });
-      adj.get(v).push({ to: u, cost, segM });
+      adj.get(u).push({ to: v, cost, segM, wNorm, isPref, isRoundabout });
+      adj.get(v).push({ to: u, cost, segM, wNorm, isPref, isRoundabout });
     }
   }
 
@@ -2653,10 +2715,12 @@ function routeBetweenPtsOnOsmWays(pA, pB, ways, preferredRoadName = '') {
     let bestScore = Infinity;
     for (const [nid, c] of nodeCoords) {
       const d = distMeters(pt, c);
-      if (d > 42) continue;
+      if (d > 65) continue;
+      const isP = nodePreferred.get(nid);
+      if (!isP && d > 42) continue;
       let score = d;
-      if (nodeServiceOnly.get(nid)) score += 28;
-      if (nodePreferred.get(nid)) score -= 8;
+      if (nodeServiceOnly.get(nid)) score += 30;
+      if (isP) score -= 24;
       if (score < bestScore) {
         bestScore = score;
         bestNid = nid;
@@ -2672,6 +2736,7 @@ function routeBetweenPtsOnOsmWays(pA, pB, ways, preferredRoadName = '') {
   // Dijkstra on small local road graph (< ~1500 nodes)
   const dist = new Map([[startNid, 0]]);
   const prev = new Map();
+  const prevEdge = new Map();
   const visited = new Set();
   const heap = [[0, startNid]];
 
@@ -2695,20 +2760,72 @@ function routeBetweenPtsOnOsmWays(pA, pB, ways, preferredRoadName = '') {
       if (nd < (dist.get(edge.to) ?? Infinity)) {
         dist.set(edge.to, nd);
         prev.set(edge.to, u);
+        prevEdge.set(edge.to, edge);
         heap.push([nd, edge.to]);
       }
     }
   }
 
   if (!prev.has(endNid)) return null;
-  const path = [];
+  const nodeSeq = [];
+  const edgeSeq = [];
   let cur = endNid;
   while (cur != null) {
-    const c = nodeCoords.get(cur);
-    path.push([Number(c.lat.toFixed(6)), Number(c.lon.toFixed(6))]);
+    nodeSeq.push(cur);
+    const pe = prevEdge.get(cur);
+    if (pe) edgeSeq.push(pe);
     cur = prev.get(cur) ?? null;
   }
-  path.reverse();
+  nodeSeq.reverse();
+  edgeSeq.reverse();
+
+  // Guard against runaway foreign-street tails (e.g. road="Østergade" drifting 300 m onto 3 unrelated side streets)
+  let trimStartIdx = 0;
+  let trimEndIdx = nodeSeq.length - 1;
+  if (prefNorms.length && edgeSeq.length >= 4) {
+    let prefDist = 0;
+    let firstPrefEdge = -1;
+    let lastPrefEdge = -1;
+    for (let i = 0; i < edgeSeq.length; i++) {
+      if (edgeSeq[i].isPref) {
+        prefDist += edgeSeq[i].segM;
+        if (firstPrefEdge < 0) firstPrefEdge = i;
+        lastPrefEdge = i;
+      }
+    }
+    if (prefDist >= 60 && lastPrefEdge >= 0) {
+      // Check trailing edges after lastPrefEdge
+      const tailForeignNames = new Set();
+      let tailDist = 0;
+      for (let i = lastPrefEdge + 1; i < edgeSeq.length; i++) {
+        tailDist += edgeSeq[i].segM;
+        if (edgeSeq[i].wNorm && !edgeSeq[i].isPref && !edgeSeq[i].isRoundabout) {
+          tailForeignNames.add(edgeSeq[i].wNorm);
+        }
+      }
+      if (tailForeignNames.size >= 2 && tailDist > 100) {
+        trimEndIdx = lastPrefEdge + 1;
+      }
+      // Check leading edges before firstPrefEdge
+      const headForeignNames = new Set();
+      let headDist = 0;
+      for (let i = 0; i < firstPrefEdge; i++) {
+        headDist += edgeSeq[i].segM;
+        if (edgeSeq[i].wNorm && !edgeSeq[i].isPref && !edgeSeq[i].isRoundabout) {
+          headForeignNames.add(edgeSeq[i].wNorm);
+        }
+      }
+      if (headForeignNames.size >= 2 && headDist > 100) {
+        trimStartIdx = firstPrefEdge;
+      }
+    }
+  }
+
+  const path = [];
+  for (let i = trimStartIdx; i <= trimEndIdx; i++) {
+    const c = nodeCoords.get(nodeSeq[i]);
+    path.push([Number(c.lat.toFixed(6)), Number(c.lon.toFixed(6))]);
+  }
   if (path.length < 2) return null;
   const pathLen = polyLengthM(path, pA.lat);
   if (pathLen > Math.max(directDist * 1.9, directDist + 140)) return null;
@@ -3143,8 +3260,8 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
 
   let ground = await callGeminiVisualGround(localKey, osmGrid, info, onProgress);
 
-  // If Pass 2 reports that part of the closure lies outside (or right at the edge of) the OSM map,
-  // automatically zoom out one level (optionally shifted in shiftDirection) and retry once.
+  // Only auto-widen from zoom 17 -> zoom 16 (~1.3 km x 1.3 km). Never degrade zoom 16 -> zoom 15
+  // (at zoom 15, town-center badges become cluttered and free coordinates lose street-level precision).
   const markerNearEdge =
     Array.isArray(ground?.o45Markers) &&
     ground.o45Markers.some((m) => {
@@ -3153,17 +3270,13 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
       return Number.isFinite(x) && Number.isFinite(y) && (x < 55 || x > 945 || y < 55 || y > 945);
     });
   const wantsWider = Boolean(ground?.needsWiderMap) || (ground?.mapMatches === true && markerNearEdge);
-  if (wantsWider && cfg.zoom >= 16) {
-    const widerZoom = cfg.zoom - 1;
-    const widerCfg =
-      widerZoom === 16
-        ? { zoom: 16, spanTiles: 4, overpassRadius: 700 }
-        : { zoom: 15, spanTiles: 4, overpassRadius: 1100 };
+  if (wantsWider && cfg.zoom >= 17) {
+    const widerCfg = { zoom: 16, spanTiles: 4, overpassRadius: 700 };
     let retryLat = centerLat;
     let retryLon = centerLon;
     const shiftVec = compassToVec(ground?.shiftDirection);
     if (shiftVec) {
-      const shiftM = cfg.zoom >= 17 ? 220 : 380;
+      const shiftM = 220;
       retryLat += (shiftVec[1] * shiftM) / 111320;
       retryLon += (shiftVec[0] * shiftM) / (111320 * Math.cos((centerLat * Math.PI) / 180));
     }
