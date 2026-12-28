@@ -27,7 +27,7 @@
       href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=20261228f" />
+    <link rel="stylesheet" href="styles.css?v=20261228j" />
   </head>
   <body>
     <header class="topbar">
@@ -99,6 +99,19 @@
               </div>
             </div>
           </div>
+          <div class="form-row extra-info-row">
+            <label for="extra-info-input">Yderligere info (valgfri)</label>
+            <textarea
+              id="extra-info-input"
+              rows="2"
+              placeholder="Fx spærret mellem nr. 10 og 24, tidsrum, omkørselsvej eller andre noter..."
+            ></textarea>
+          </div>
+          <div id="ai-action-row" class="ai-action-row hidden">
+            <button id="btn-run-ai" class="btn btn-gemini btn-full" type="button">
+              ✨ Analysér skilteplan med Gemini
+            </button>
+          </div>
           <div id="ai-box" class="ai-box hidden"></div>
           <div id="ai-learn-box" class="ai-learn-box hidden">
             <div class="ai-learn-row">
@@ -115,20 +128,6 @@
               <span class="muted">Træk evt. punktet eller spærringen på kortet først, og gem så AI lærer.</span>
               <button id="btn-clear-lessons" class="btn-link hidden" type="button">Nulstil lærte</button>
             </div>
-          </div>
-
-          <div class="form-row extra-info-row">
-            <label for="extra-info-input">Yderligere info (valgfri)</label>
-            <textarea
-              id="extra-info-input"
-              rows="2"
-              placeholder="Fx spærret mellem nr. 10 og 24, tidsrum, omkørselsvej eller andre noter..."
-            ></textarea>
-          </div>
-          <div id="ai-action-row" class="ai-action-row hidden">
-            <button id="btn-run-ai" class="btn btn-secondary btn-full" type="button">
-              🤖 Analysér skilteplan med Gemini
-            </button>
           </div>
 
           <details class="copilot-bridge">

@@ -629,6 +629,34 @@ textarea {
   background: light-dark(#dbe3f0, #343140);
 }
 
+.btn-gemini {
+  background: linear-gradient(135deg, light-dark(#2563eb, #f5b700) 0%, light-dark(#4f46e5, #f59e0b) 100%);
+  color: light-dark(#ffffff, #161d27);
+  border-color: light-dark(#1d4ed8, #d97706);
+  padding: 12px 16px;
+  font-size: 0.95rem;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  box-shadow: 0 6px 16px light-dark(rgba(37, 99, 235, 0.32), rgba(245, 183, 0, 0.3));
+  transition: filter 0.15s, transform 0.12s, box-shadow 0.15s;
+}
+.btn-gemini:hover:not(:disabled) {
+  filter: brightness(1.07);
+  transform: translateY(-1px);
+  box-shadow: 0 8px 20px light-dark(rgba(37, 99, 235, 0.4), rgba(245, 183, 0, 0.38));
+}
+.btn-gemini:active:not(:disabled) {
+  transform: translateY(0);
+}
+.btn-gemini.is-loading {
+  background: light-dark(#eff6ff, rgba(245, 183, 0, 0.16));
+  color: light-dark(#1d4ed8, #f5b700);
+  border-color: light-dark(#2563eb, #f5b700);
+  box-shadow: none;
+  filter: none;
+  transform: none;
+}
+
 .btn-outline {
   background: var(--surface-2);
   border: 1px solid var(--border);
