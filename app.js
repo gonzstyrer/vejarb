@@ -1848,7 +1848,7 @@ function gridXYToLatLon(x, y, meta) {
   return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) };
 }
 
-function pickOsmGridZoom() {
+function pickOsmGridConfig() {
   const pts = state.closurePts.length >= 2 ? state.closurePts : [[state.lat, state.lon]];
   let maxSpan = 0;
   for (let i = 0; i < pts.length; i++) {
@@ -1857,10 +1857,111 @@ function pickOsmGridZoom() {
       if (d > maxSpan) maxSpan = d;
     }
   }
-  if (maxSpan > 3200) return null; // Very long rural corridor (>3.2 km), keep Pass 1
-  if (maxSpan > 1300) return 14;
-  if (maxSpan > 450) return 15;
-  return 16;
+  if (maxSpan > 3600) return null; // Very long rural corridor (>3.6 km), keep Pass 1
+  if (maxSpan > 2200) return { zoom: 14, spanTiles: 3, overpassRadius: 0 };
+  if (maxSpan > 900) return { zoom: 15, spanTiles: 3, overpassRadius: 0 };
+  if (maxSpan > 420) return { zoom: 16, spanTiles: 4, overpassRadius: 650 };
+  return { zoom: 17, spanTiles: 4, overpassRadius: 380 };
+}
+
+function latLonToGridXY(lat, lon, meta) {
+  const x = ((lonToTileFloat(lon, meta.zoom) - meta.topLeftTileX) / meta.spanTiles) * 1000;
+  const y = ((latToTileFloat(lat, meta.zoom) - meta.topLeftTileY) / meta.spanTiles) * 1000;
+  return [x, y];
+}
+
+async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta) {
+  if (!radiusM || radiusM <= 0) return { ways: [], junctions: [] };
+  const q = `[out:json][timeout:6];way(around:${radiusM},${centerLat.toFixed(5)},${centerLon.toFixed(5)})["highway"];out body geom;`;
+  const endpoints = [
+    'https://overpass-api.de/api/interpreter',
+    'https://lz4.overpass-api.de/api/interpreter',
+  ];
+  let elements = null;
+  for (const url of endpoints) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'data=' + encodeURIComponent(q),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const text = await res.text();
+        if (text.trim().startsWith('{')) {
+          elements = JSON.parse(text).elements || [];
+          break;
+        }
+      }
+    } catch {}
+  }
+  if (!elements) return { ways: [], junctions: [] };
+
+  const skipHw = /^(footway|cycleway|path|steps|pedestrian|proposed|construction|bridleway|track)$/i;
+  const ways = elements.filter((e) => {
+    const hw = e.tags?.highway || '';
+    if (e.type !== 'way' || !hw || skipHw.test(hw)) return false;
+    if (hw === 'service' && !e.tags?.name) return false; // keep named service streets like Vaskerivej
+    return Array.isArray(e.geometry) && e.geometry.length >= 2;
+  });
+
+  const nodeMap = new Map();
+  for (const w of ways) {
+    const name = w.tags?.name || '';
+    const nodes = w.nodes || [];
+    for (let i = 0; i < nodes.length; i++) {
+      const nid = nodes[i];
+      const g = w.geometry[i];
+      if (!g) continue;
+      if (!nodeMap.has(nid)) {
+        nodeMap.set(nid, { nid, lat: g.lat, lon: g.lon, names: new Set(), deg: 0 });
+      }
+      const rec = nodeMap.get(nid);
+      if (name) rec.names.add(name);
+      rec.deg += i === 0 || i === nodes.length - 1 ? 1 : 2;
+    }
+  }
+
+  const rawJunctions = [];
+  for (const rec of nodeMap.values()) {
+    if (rec.names.size >= 2 || rec.deg >= 3) {
+      const [x, y] = latLonToGridXY(rec.lat, rec.lon, meta);
+      if (x >= 35 && x <= 965 && y >= 35 && y <= 965) {
+        rawJunctions.push({ lat: rec.lat, lon: rec.lon, x, y, names: [...rec.names], deg: rec.deg });
+      }
+    }
+  }
+  rawJunctions.sort((a, b) => b.names.length - a.names.length || b.deg - a.deg);
+
+  const junctions = [];
+  for (const j of rawJunctions) {
+    const existing = junctions.find((k) => distMeters(k, j) < 16);
+    if (existing) {
+      j.names.forEach((n) => {
+        if (!existing.names.includes(n)) existing.names.push(n);
+      });
+    } else if (junctions.length < 28) {
+      junctions.push({
+        id: 0,
+        lat: Number(j.lat.toFixed(6)),
+        lon: Number(j.lon.toFixed(6)),
+        x: Number(j.x.toFixed(1)),
+        y: Number(j.y.toFixed(1)),
+        names: j.names,
+      });
+    }
+  }
+
+  // Visual left-to-right, top-to-bottom numbering
+  junctions.sort((a, b) => Math.round(a.x / 80) - Math.round(b.x / 80) || a.y - b.y);
+  junctions.forEach((j, idx) => {
+    j.id = idx + 1;
+  });
+
+  return { ways, junctions };
 }
 
 function loadImageWithTimeout(url, timeoutMs = 6000) {
@@ -1880,13 +1981,14 @@ function loadImageWithTimeout(url, timeoutMs = 6000) {
   });
 }
 
-async function buildOsmGridReference(centerLat, centerLon, zoom) {
-  const spanTiles = 3;
-  const sizePx = spanTiles * 256; // 768x768
+async function buildOsmGridReference(centerLat, centerLon, cfg) {
+  const { zoom, spanTiles, overpassRadius } = cfg;
+  const sizePx = spanTiles * 256; // 1024x1024 at spanTiles=4, 768x768 at spanTiles=3
   const cxTile = lonToTileFloat(centerLon, zoom);
   const cyTile = latToTileFloat(centerLat, zoom);
   const topLeftTileX = cxTile - spanTiles / 2;
   const topLeftTileY = cyTile - spanTiles / 2;
+  const meta = { topLeftTileX, topLeftTileY, spanTiles, zoom };
 
   const minTx = Math.floor(topLeftTileX);
   const maxTx = Math.floor(topLeftTileX + spanTiles);
@@ -1900,9 +2002,14 @@ async function buildOsmGridReference(centerLat, centerLon, zoom) {
       jobs.push(loadImageWithTimeout(url, 6000).then((img) => ({ tx, ty, img })));
     }
   }
-  const tiles = await Promise.all(jobs);
+
+  // Fetch OSM tiles and Overpass road graph in parallel
+  const [tiles, graph] = await Promise.all([
+    Promise.all(jobs),
+    fetchOsmRoadGraph(centerLat, centerLon, overpassRadius, meta),
+  ]);
   const loadedCount = tiles.filter((t) => t.img).length;
-  if (loadedCount < 6) return null;
+  if (loadedCount < Math.floor(spanTiles * spanTiles * 0.6)) return null;
 
   const canvas = document.createElement('canvas');
   canvas.width = sizePx;
@@ -1920,10 +2027,10 @@ async function buildOsmGridReference(centerLat, centerLon, zoom) {
 
   // Draw crisp 100..900 blue dashed coordinate grid with white label pills
   ctx.save();
-  ctx.strokeStyle = 'rgba(37, 99, 235, 0.45)';
+  ctx.strokeStyle = 'rgba(37, 99, 235, 0.38)';
   ctx.lineWidth = 1;
   ctx.setLineDash([4, 4]);
-  ctx.font = 'bold 12px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.font = 'bold 13px "Plus Jakarta Sans", system-ui, sans-serif';
   ctx.textBaseline = 'middle';
   for (let v = 100; v <= 900; v += 100) {
     const pos = (v / 1000) * sizePx;
@@ -1934,37 +2041,60 @@ async function buildOsmGridReference(centerLat, centerLon, zoom) {
     ctx.lineTo(sizePx, pos);
     ctx.stroke();
 
-    // Top X label
     ctx.setLineDash([]);
     ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
-    ctx.fillRect(pos - 16, 2, 32, 16);
+    ctx.fillRect(pos - 18, 2, 36, 17);
     ctx.fillStyle = '#1d4ed8';
     ctx.textAlign = 'center';
-    ctx.fillText(String(v), pos, 10);
+    ctx.fillText(String(v), pos, 11);
 
-    // Left Y label
     ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
-    ctx.fillRect(2, pos - 8, 32, 16);
+    ctx.fillRect(2, pos - 9, 36, 17);
     ctx.fillStyle = '#1d4ed8';
-    ctx.fillText(String(v), 18, pos);
+    ctx.fillText(String(v), 20, pos);
     ctx.setLineDash([4, 4]);
   }
   ctx.restore();
 
+  // Draw Set-of-Mark numbered junction badges directly onto the OSM map
+  if (graph.junctions.length) {
+    ctx.save();
+    ctx.font = 'bold 13px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const r = sizePx >= 900 ? 12 : 10;
+    for (const j of graph.junctions) {
+      const px = (j.x / 1000) * sizePx;
+      const py = (j.y / 1000) * sizePx;
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(30, 58, 138, 0.92)';
+      ctx.fill();
+      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(String(j.id), px, py + 0.5);
+    }
+    ctx.restore();
+  }
+
   let dataUrl;
   try {
-    dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    dataUrl = canvas.toDataURL('image/jpeg', 0.9);
   } catch {
     return null;
   }
   return {
     base64: dataUrl.split(',')[1],
     mimeType: 'image/jpeg',
-    meta: { topLeftTileX, topLeftTileY, spanTiles, zoom },
+    meta,
+    junctions: graph.junctions,
+    ways: graph.ways,
   };
 }
 
-function buildVisualGroundPrompt(hasCrop, info) {
+function buildVisualGroundPrompt(hasCrop, info, junctions = []) {
   const planDesc = hasCrop
     ? 'BILLEDE 1 er hele skilteplanen og BILLEDE 2 er et skarpt nærbillede af spærringen.'
     : 'BILLEDE 1 er skilteplanen.';
@@ -1972,31 +2102,230 @@ function buildVisualGroundPrompt(hasCrop, info) {
   if (info?.closedStreet) hintParts.push(`Foreløbig vej: ${info.closedStreet}`);
   if (info?.closedDescription) hintParts.push(`Foreløbig beskrivelse: ${info.closedDescription}`);
   const hintLine = hintParts.length ? `\nKontekst fra trin 1: ${hintParts.join(' | ')}` : '';
+  const junctionBlock = junctions.length
+    ? `\nNUMMEREREDE VEJKRYDS PÅ OPENSTREETMAP-KORTET (mørkeblå nummererede cirkler):\n${junctions
+        .map((j) => `#${j.id} (x=${Math.round(j.x)}, y=${Math.round(j.y)}): ${j.names.join(' & ') || 'Vejkryds'}`)
+        .join('\n')}\n`
+    : '';
   return `Du sammenligner to kort over det SAMME område i Danmark:
 - ${planDesc}
-- DET SIDSTE BILLEDE er OpenStreetMap-kortet over samme område med et blåt koordinatgitter, hvor X går fra 0 (venstre) til 1000 (højre) og Y går fra 0 (top) til 1000 (bund).
-
+- DET SIDSTE BILLEDE er et skarpt OpenStreetMap-kort over samme område med et blåt koordinatgitter (X: 0..1000 venstre→højre, Y: 0..1000 top→bund)${junctions.length ? ' samt nummererede mørkeblå cirkler (#1, #2, ...) på hvert vejkryds' : ''}.
+${junctionBlock}
 OPGAVE:
-1. Tjek først om skilteplanen og OpenStreetMap-kortet viser det samme område (sæt "mapMatches": false hvis de ikke matcher).
+1. Tjek om skilteplanen og OpenStreetMap-kortet viser samme område ("mapMatches": true/false).
 2. Find HVER ENESTE fysiske spærring på skilteplanen: rød/hvide O45-spærrebomme, røde afspærringsstreger hen over en vej, eller rundt sort/hvidt vejarbejder-ikon (på NT-kort sidder spærringen på den mørkegrå busrute-streg, IKKE på den røde stiplede omkørsel!).
-   - IGNORÉR blå L11/L12 "blind vej"-skilte og gule/grønne/røde stiplede omkørsler — de markerer IKKE den fysiske spærring!
-3. Match hver O45-bom / spærring visuelt over på det PRÆCISE punkt på OpenStreetMap-kortet (ved at sammenligne vejgeometri, rundkørsler, sideveje, kirker, søer, tankstationer og gadenavne) og aflæs nøjagtige koordinater (x, y i 0..1000) ud fra de blå gitterlinjer (100..900).
+   - IGNORÉR blå L11/L12 "blind vej"-skilte og gule/grønne/røde stiplede omkørsler — de markerer IKKE selve spærringen!
+3. Match hver O45-bom / spærring NØJAGTIGT over på OpenStreetMap-kortet (sammenlign rundkørsler, sideveje, bygninger, husnumre, søer, kirker og krydsnumre) og aflæs:
+   - Nøjagtige (x, y) i 0..1000 på OpenStreetMap-kortet.
+   - Hvilke nummererede kryds (#) spærringen ligger ved eller imellem!
 4. Angiv alle fysisk SPÆRREDE vejstrækninger i "closedSegments":
-   - Hvis O45-bomme spærrer en sammenhængende hovedstrækning (fx langs en hovedvej gennem en by eller mellem to kryds), sæt hovedstrækningen som segment 1 med [x, y]-punkter langs kørebanen fra den ene yderste O45-bom til den anden.
-   - Hvis en ekstra O45-bom står et lille stykke inde på en sidevej/stikvej ind til den spærrede hovedstrækning (fx i starten af en sidevej fra en rundkørsel), tilføj kun den KORTE spærrede sidegren som et separat segment (fra krydset på hovedvejen ud til selve den O45-bom — ALDRIG videre ned til et blåt L11-skilt!).
-   - VIGTIGT OM ÅBNE HOVEDVEJE: Hvis en O45-bom står på en sidevej lige FØR en åben hovedvej (fx på Rimmensgade før Rådhus Allé, på Thomas Morilds Vej før Idræts Allé, eller på L.P. Houmøllers Vej før Gærumvej), så sæt punktet inde på selve sidevejen (~10-15 m før hovedvejen), IKKE ude i selve den åbne hovedvej! Hvis 2 O45-bomme står i vinkel og spærrer selve krydset, må segmentet gå helt ind i krydset.${hintLine}
+   - HOVEDSTRÆKNING mellem to kryds: udfyld både "startNode" og "endNode" (kryds-ID fra listen ovenfor) SAMT "points" med de præcise [x, y]-punkter langs kørebanen!
+     * Sæt "startOpen": true hvis selve krydset ved startNode er ÅBENT for trafik/omkørsel (fx når O45-bommen står lige INDE på strækningen efter krydset, fx øst for Enghavevej eller vest for Rådhus Allé/Møllegade/Gærumvej!). Sæt "startOpen": false hvis selve krydset er spærret. Samme for "endOpen".
+   - KORT SIDEGREN ud fra ét kryds (fx når en ekstra O45-bom står 15-40 m inde på en sidevej som Kammervej NORD for et kryds, eller starten af Søndergade SYDØST for en rundkørsel):
+     * Sæt "startNode" til kryds-ID'et, lad "endNode" være null, udfyld det PRÆCISE "roadName" fra OpenStreetMap-kortet (forveksl fx ALDRIG en nordgående sidevej som Kammervej med en sydgående som Kirkestræde!), angiv kompasretning "direction" ("north"|"south"|"east"|"west"|"northeast"|"northwest"|"southeast"|"southwest"), "metersFromNode" (ca. afstand i meter fra krydset ud til O45-bommen, fx 20-40) samt "points": [[x_kryds, y_kryds], [x_o45, y_o45]].
+     * Sæt "startOpen": true hvis selve hovedvejskrydset ved startNode er åbent (fx O45 på en sidevej før en åben hovedvej som Thomas Morilds Vej før Idræts Allé); sæt "startOpen": false hvis hovedvejen ved startNode også er spærret.${hintLine}
 
 Svar KUN med ren JSON:
 {
   "mapMatches": true,
-  "o45Markers": [{"label": "præcist vejnavn/kryds aflæst fra OpenStreetMap-kortet", "x": 500, "y": 500}],
-  "closedSegments": [{"road": "vejnavn(e) fra OpenStreetMap-kortet", "points": [[x1, y1], [x2, y2]]}],
+  "o45Markers": [{"label": "præcist vejnavn/kryds fra OpenStreetMap-kortet", "x": 500, "y": 500}],
+  "closedSegments": [
+    {
+      "road": "vejnavn(e) fra OpenStreetMap-kortet",
+      "roadName": "eksakt navn på sidegren hvis sidegren, ellers tom streng",
+      "startNode": null,
+      "startOpen": false,
+      "endNode": null,
+      "endOpen": false,
+      "direction": null,
+      "metersFromNode": null,
+      "points": [[x1, y1], [x2, y2]]
+    }
+  ],
   "notes": "kort forklaring af det visuelle match"
 }`;
 }
 
+function compassToVec(dir) {
+  const s = String(dir || '').trim().toLowerCase();
+  const map = {
+    n: [0, 1], north: [0, 1], nord: [0, 1],
+    s: [0, -1], south: [0, -1], syd: [0, -1],
+    e: [1, 0], east: [1, 0], øst: [1, 0], ost: [1, 0],
+    w: [-1, 0], west: [-1, 0], vest: [-1, 0],
+    ne: [0.707, 0.707], northeast: [0.707, 0.707], nordøst: [0.707, 0.707], nordost: [0.707, 0.707],
+    nw: [-0.707, 0.707], northwest: [-0.707, 0.707], nordvest: [-0.707, 0.707],
+    se: [0.707, -0.707], southeast: [0.707, -0.707], sydøst: [0.707, -0.707], sydost: [0.707, -0.707],
+    sw: [-0.707, -0.707], southwest: [-0.707, -0.707], sydvest: [-0.707, -0.707],
+  };
+  return map[s] || null;
+}
+
+function traceBranchOnOsmWays(startNode, roadName, dirVec, endHintPt, targetMeters, startOpen, ways) {
+  if (!startNode || !Array.isArray(ways) || !ways.length) return null;
+  const targetNorm = normStreetName(roadName);
+  const refLat = startNode.lat;
+  const cos = Math.cos((refLat * Math.PI) / 180);
+
+  let wantVec = dirVec;
+  if (!wantVec && endHintPt) {
+    const dx = (endHintPt.lon - startNode.lon) * cos;
+    const dy = endHintPt.lat - startNode.lat;
+    const l = Math.hypot(dx, dy);
+    if (l > 1e-7) wantVec = [dx / l, dy / l];
+  }
+
+  const branches = [];
+  for (const w of ways) {
+    const coords = (w.geometry || []).map((g) => [g.lat, g.lon]);
+    if (coords.length < 2) continue;
+    let bestIdx = -1;
+    let bestD = Infinity;
+    for (let i = 0; i < coords.length; i++) {
+      const d = distMeters(startNode, { lat: coords[i][0], lon: coords[i][1] });
+      if (d < bestD) {
+        bestD = d;
+        bestIdx = i;
+      }
+    }
+    if (bestD > 20 || bestIdx < 0) continue;
+
+    // Extract up to two outgoing rays from bestIdx along this way
+    const rays = [];
+    if (bestIdx < coords.length - 1) rays.push(coords.slice(bestIdx));
+    if (bestIdx > 0) rays.push(coords.slice(0, bestIdx + 1).reverse());
+
+    const wNorm = normStreetName(w.tags?.name || '');
+    for (const ray of rays) {
+      const rayLen = polyLengthM(ray, refLat);
+      if (rayLen < 12) continue;
+      const probePt = pointAtPolyDist(ray, Math.min(25, rayLen), refLat);
+      const dx = (probePt[1] - ray[0][1]) * cos;
+      const dy = probePt[0] - ray[0][0];
+      const l = Math.hypot(dx, dy);
+      if (l < 1e-7) continue;
+      const rVec = [dx / l, dy / l];
+
+      let score = 0;
+      if (targetNorm && wNorm) {
+        if (wNorm === targetNorm) score += 120;
+        else if (wNorm.includes(targetNorm) || targetNorm.includes(wNorm)) score += 90;
+        else score -= 40;
+      }
+      if (wantVec) {
+        const dot = rVec[0] * wantVec[0] + rVec[1] * wantVec[1];
+        score += dot * 60;
+      }
+      branches.push({ ray, rayLen, score });
+    }
+  }
+
+  if (!branches.length) return null;
+  branches.sort((a, b) => b.score - a.score);
+  const winner = branches[0];
+  if (winner.score < -10) return null;
+
+  const span = Math.max(15, Math.min(75, Number(targetMeters) || 30));
+  const d0 = startOpen ? Math.min(14, Math.max(0, winner.rayLen - 16)) : 0;
+  const d1 = Math.min(winner.rayLen, d0 + span);
+  if (d1 - d0 < 10) return null;
+  return slicePolyByDistance(winner.ray, d0, d1, refLat);
+}
+
+async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = []) {
+  const junctions = osmGrid.junctions || [];
+  const ways = osmGrid.ways || [];
+  const byId = new Map(junctions.map((j) => [j.id, j]));
+
+  const markerLabels = (Array.isArray(o45Markers) ? o45Markers : [])
+    .map((m) => String(m?.label || '').toLowerCase())
+    .filter(Boolean);
+  const labelSaysSideOfNode = (node) => {
+    if (!node?.names?.length || !markerLabels.length) return false;
+    return node.names.some((name) => {
+      const low = name.toLowerCase();
+      return markerLabels.some(
+        (lbl) =>
+          lbl.includes(low) &&
+          /(?:\b(?:før|vest\s+for|øst\s+for|nord\s+for|syd\s+for|efter)\s+)/i.test(lbl)
+      );
+    });
+  };
+
+  const rawPts = Array.isArray(seg?.points) ? seg.points : [];
+  const latLngPts = [];
+  for (const pair of rawPts) {
+    const x = Number(Array.isArray(pair) ? pair[0] : pair?.x);
+    const y = Number(Array.isArray(pair) ? pair[1] : pair?.y);
+    if (Number.isFinite(x) && Number.isFinite(y) && x >= 5 && x <= 995 && y >= 5 && y <= 995) {
+      latLngPts.push(gridXYToLatLon(x, y, osmGrid.meta));
+    }
+  }
+
+  const startNode = seg?.startNode != null ? byId.get(Number(seg.startNode)) : null;
+  const endNode = seg?.endNode != null ? byId.get(Number(seg.endNode)) : null;
+
+  // Case A: Main segment anchored between two numbered junctions (e.g. #2 Enghavevej -> #11 Møllegade)
+  if (startNode && endNode && startNode.id !== endNode.id) {
+    const routePts = await snapClosureLineToRoad([startNode, endNode], 4500);
+    if (routePts.length >= 2) {
+      const refLat = routePts[0][0];
+      const totalLen = polyLengthM(routePts, refLat);
+      if (totalLen >= 18) {
+        let dStart = 0;
+        let dEnd = totalLen;
+        if (latLngPts.length >= 2) {
+          const p0Proj = distanceAlongPolyToPoint(routePts, [latLngPts[0].lat, latLngPts[0].lon], refLat);
+          const p1Proj = distanceAlongPolyToPoint(
+            routePts,
+            [latLngPts[latLngPts.length - 1].lat, latLngPts[latLngPts.length - 1].lon],
+            refLat
+          );
+          if (p0Proj.perpDist <= 35 && p0Proj.distAlong > 8 && p0Proj.distAlong < totalLen * 0.45) {
+            dStart = p0Proj.distAlong;
+          }
+          if (p1Proj.perpDist <= 35 && p1Proj.distAlong > totalLen * 0.55 && p1Proj.distAlong < totalLen - 8) {
+            dEnd = p1Proj.distAlong;
+          }
+        }
+        // Guarantee open intersection clearance (>= 14 m inset) when marked open or described as before/side of junction
+        const isStartOpen = Boolean(seg.startOpen) || labelSaysSideOfNode(startNode);
+        const isEndOpen = Boolean(seg.endOpen) || labelSaysSideOfNode(endNode);
+        if (isStartOpen && totalLen > 32) dStart = Math.max(dStart, 14);
+        if (isEndOpen && totalLen > 32) dEnd = Math.min(dEnd, totalLen - 14);
+        if (dEnd - dStart >= 10) {
+          return slicePolyByDistance(routePts, dStart, dEnd, refLat);
+        }
+      }
+    }
+  }
+
+  // Case B: Short side-street branch starting from one numbered junction (e.g. Kammervej north from #5, Søndergade SE from #4)
+  if (startNode && !endNode && ways.length) {
+    const endHintPt = latLngPts.length >= 2 ? latLngPts[latLngPts.length - 1] : null;
+    const hintDist = endHintPt ? distMeters(startNode, endHintPt) : null;
+    const targetM = Number(seg.metersFromNode) || (hintDist && hintDist >= 12 && hintDist <= 85 ? hintDist : 30);
+    const branchPts = traceBranchOnOsmWays(
+      startNode,
+      seg.roadName || seg.road || '',
+      compassToVec(seg.direction),
+      endHintPt,
+      targetM,
+      Boolean(seg.startOpen),
+      ways
+    );
+    if (branchPts && branchPts.length >= 2) return branchPts;
+  }
+
+  // Case C: Fallback to free (x, y) coordinates snapped via OSRM
+  if (latLngPts.length >= 2) {
+    return await snapPass2Segment(latLngPts);
+  }
+  return null;
+}
+
 async function callGeminiVisualGround(apiKey, osmGrid, info, onProgress) {
-  const prompt = buildVisualGroundPrompt(Boolean(state.cropBase64), info);
+  const prompt = buildVisualGroundPrompt(Boolean(state.cropBase64), info, osmGrid.junctions);
   if (state.hasServerApi) {
     const resp = await fetch('/api/ground-plan', {
       method: 'POST',
@@ -2091,8 +2420,8 @@ async function snapPass2Segment(latLngPts) {
 }
 
 async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
-  const zoom = pickOsmGridZoom();
-  if (!zoom) return null;
+  const cfg = pickOsmGridConfig();
+  if (!cfg) return null;
 
   // Compute center of Pass 1 closure (or marker center)
   let centerLat = state.lat;
@@ -2104,7 +2433,7 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
     centerLon = c.lng;
   }
 
-  const osmGrid = await buildOsmGridReference(centerLat, centerLon, zoom);
+  const osmGrid = await buildOsmGridReference(centerLat, centerLon, cfg);
   if (!osmGrid) return null;
 
   const ground = await callGeminiVisualGround(localKey, osmGrid, info, onProgress);
@@ -2114,21 +2443,11 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
 
   const validSegments = [];
   for (const seg of ground.closedSegments.slice(0, 5)) {
-    const rawPts = Array.isArray(seg?.points) ? seg.points : [];
-    const latLngPts = [];
-    for (const pair of rawPts) {
-      const x = Number(Array.isArray(pair) ? pair[0] : pair?.x);
-      const y = Number(Array.isArray(pair) ? pair[1] : pair?.y);
-      if (Number.isFinite(x) && Number.isFinite(y) && x >= 5 && x <= 995 && y >= 5 && y <= 995) {
-        latLngPts.push(gridXYToLatLon(x, y, osmGrid.meta));
-      }
-    }
-    if (latLngPts.length < 2) continue;
-    const snapped = await snapPass2Segment(latLngPts);
+    const snapped = await buildPreciseSegmentFromGround(seg, osmGrid, ground.o45Markers);
     if (snapped && snapped.length >= 2) {
       const segLen = polyLengthM(snapped, snapped[0][0]);
       if (segLen >= 8 && segLen <= 4500) {
-        validSegments.push({ pts: snapped, len: segLen, road: String(seg.road || '').trim() });
+        validSegments.push({ pts: snapped, len: segLen, road: String(seg.road || seg.roadName || '').trim() });
       }
     }
   }
