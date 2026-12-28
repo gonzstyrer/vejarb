@@ -1664,7 +1664,7 @@ function renderAiBox(info, labelPrefix, locatedVia = '') {
 
 const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
 - HØJESTE PRIORITET — SKILTETS FAKTISKE PLACERING, PIL & VEJNAVNESKIFT VED KRYDS: Ignorér vejnavnet i projektets overskrift/titel OG i filnavnet på almindelige skilteplaner (brug KUN filnavn som vejnavne-hint på NT-omlægningskort med NT-logo)! Mange danske gader skifter navn på hver side af en krydsende hovedvej (fx "Lundevej" vest for Barfredsvej bliver til "Fasanvej" øst for Barfredsvej mod Ørnevej — og begge sider kan have husnummer 4-6!). Kig derfor altid visuelt på selve kortet, følg pilen fra hvert O45-/C21-skilt ind på den konkrete vej, tjek hvilken SIDE af hovedkrydset spærringen ligger på (mellem hvilke to tværveje/landemærker, fx mellem Barfredsvej og Ørnevej), og angiv altid de to nærmeste krydsende tværveje på hver side af spærringen i "betweenCrossStreets" (fx ["Barfredsvej", "Ørnevej"]).
-- O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! TÆL HVER ENESTE rød/hvide O45-bom på kortet — både vandrette og lodrette — OGSÅ hvis en O45-bom står lige under en gul F14-pil eller ved et vejnummer (fx "[585]") uden vejnavn lige ved siden af (følg i så fald vejnummeret/hovedvejen ud på hele planen for at finde vejnavnet, fx "Gærumvej"). Skriv alle O45-steder i "closureLocations".
+- O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! TÆL HVER ENESTE rød/hvide O45-bom på kortet — både vandrette og lodrette — OGSÅ hvis en O45-bom er lille (ofte med små gule lys/prikker) eller står lige under en gul F14-pil eller ved et vejnummer (fx "[585]") uden vejnavn lige ved siden af (følg i så fald vejnummeret/hovedvejen ud på hele planen for at finde vejnavnet, fx "Gærumvej"). Ved længere hovedgade-/bymidte-spærringer (fx byfest): følg hele den spærrede hovedgade ud til BEGGE yderender, så både første og sidste O45-kryds langs hovedgaden + spærrede sideveje kommer med i "closureLocations" (aldrig kun ét punkt i den ene ende). Skriv alle O45-steder i "closureLocations".
 - TVÆRVEJS-ENDE & SKJULTE HOVEDVEJSNAVNE: Når en tværvej forbinder to parallelle veje (fx en gennemgående hovedvej i nord og en parallel sidevej/kirkevej i syd), så tjek ALTID hvilken ende af tværvejen O45-bommen faktisk sidder i — forveksl IKKE et O45-kryds oppe på hovedvejen med L11 blind vej eller gule omkørselsskilte nede ved den parallelle sidevej! Hvis et skilt delvist dækker et vejnavn på hovedvejen (fx "...UMVEJ"), så følg den lige hovedvej ud mod venstre/højre på hele planen (Billede 1) for at læse det fulde vejnavn (fx "Tårsvej", "Skærumvej") i stedet for at genbruge en tilstødende sidevejs navn på alle O45-bomme.
 - ÅBENT VS. LUKKET KRYDS ("closedIntersections"): Hvis der kun står ÉN O45-bom på sidevejen før en hovedvej (fx på L.P. Houmøllers Vej før Gærumvej, eller på Rimmensgade før Rådhus Allé), er hovedvejen ÅBEN og skal IKKE i "closedIntersections". Hvis der derimod står TO O45-bomme i vinkel/på flere sider af selve krydset (fx både på tværvejen Elias Andersens Vej OG på L.P. Houmøllers Vej ved/syd for krydset), er SELVE KRYDSET spærret — skriv da krydset i "closedIntersections"!
 - RUNDT VEJARBEJDER-IKON & NT-OMLÆGNINGSKORT (NT-logo / MapCentia):
@@ -1878,7 +1878,12 @@ function gridXYToLatLon(x, y, meta) {
 }
 
 function pickOsmGridConfig() {
-  const pts = state.closurePts.length >= 2 ? state.closurePts : [[state.lat, state.lon]];
+  if (state.closurePts.length < 2) {
+    // Only a single anchor point from Pass 1 — span is unknown (e.g. long main street / town-center event),
+    // so start at zoom 16 (~1.3 km x 1.3 km at 1024x1024 px) instead of zoom 17 (~660 m).
+    return { zoom: 16, spanTiles: 4, overpassRadius: 700 };
+  }
+  const pts = state.closurePts;
   let maxSpan = 0;
   for (let i = 0; i < pts.length; i++) {
     for (let j = i + 1; j < pts.length; j++) {
@@ -1889,8 +1894,22 @@ function pickOsmGridConfig() {
   if (maxSpan > 3600) return null; // Very long rural corridor (>3.6 km), keep Pass 1
   if (maxSpan > 2200) return { zoom: 14, spanTiles: 3, overpassRadius: 0 };
   if (maxSpan > 900) return { zoom: 15, spanTiles: 3, overpassRadius: 0 };
-  if (maxSpan > 420) return { zoom: 16, spanTiles: 4, overpassRadius: 650 };
+  if (maxSpan > 420) return { zoom: 16, spanTiles: 4, overpassRadius: 700 };
   return { zoom: 17, spanTiles: 4, overpassRadius: 380 };
+}
+
+function extractPreferredStreets(info) {
+  const out = [];
+  const addParts = (str) => {
+    String(str || '')
+      .split(/[/+,&]|\bog\b/i)
+      .map((s) => s.replace(/\s+\d+[a-z]?$/i, '').trim())
+      .filter((s) => s.length >= 3 && !/^\d{4}\b/.test(s))
+      .forEach((s) => out.push(s));
+  };
+  addParts(info?.closedStreet);
+  if (info?.address) addParts(String(info.address).split(',')[0]);
+  return [...new Set(out)];
 }
 
 function latLonToGridXY(lat, lon, meta) {
@@ -1899,7 +1918,7 @@ function latLonToGridXY(lat, lon, meta) {
   return [x, y];
 }
 
-async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta) {
+async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta, preferredStreets = []) {
   if (!radiusM || radiusM <= 0) return { ways: [], junctions: [] };
   const q = `[out:json][timeout:6];way(around:${radiusM},${centerLat.toFixed(5)},${centerLon.toFixed(5)})["highway"];out body geom;`;
   const endpoints = [
@@ -1954,25 +1973,52 @@ async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta) {
     }
   }
 
+  const preferredNorms = (Array.isArray(preferredStreets) ? preferredStreets : [])
+    .map(normStreetName)
+    .filter((s) => s.length >= 3);
+  const matchesPreferred = (names) =>
+    preferredNorms.length > 0 &&
+    names.some((n) => {
+      const nn = normStreetName(n);
+      return Boolean(nn && preferredNorms.some((p) => nn === p || nn.includes(p) || p.includes(nn)));
+    });
+
   const rawJunctions = [];
   for (const rec of nodeMap.values()) {
     if (rec.names.size >= 2 || rec.deg >= 3) {
       const [x, y] = latLonToGridXY(rec.lat, rec.lon, meta);
       if (x >= 35 && x <= 965 && y >= 35 && y <= 965) {
-        rawJunctions.push({ lat: rec.lat, lon: rec.lon, x, y, names: [...rec.names], deg: rec.deg });
+        const names = [...rec.names];
+        rawJunctions.push({
+          lat: rec.lat,
+          lon: rec.lon,
+          x,
+          y,
+          names,
+          deg: rec.deg,
+          preferred: matchesPreferred(names) ? 1 : 0,
+          centerDist: distMeters({ lat: centerLat, lon: centerLon }, rec),
+        });
       }
     }
   }
-  rawJunctions.sort((a, b) => b.names.length - a.names.length || b.deg - a.deg);
+  rawJunctions.sort(
+    (a, b) =>
+      b.preferred - a.preferred ||
+      b.names.length - a.names.length ||
+      b.deg - a.deg ||
+      a.centerDist - b.centerDist
+  );
 
+  const mergeDistM = meta.zoom <= 16 ? 22 : 16;
   const junctions = [];
   for (const j of rawJunctions) {
-    const existing = junctions.find((k) => distMeters(k, j) < 16);
+    const existing = junctions.find((k) => distMeters(k, j) < mergeDistM);
     if (existing) {
       j.names.forEach((n) => {
         if (!existing.names.includes(n)) existing.names.push(n);
       });
-    } else if (junctions.length < 28) {
+    } else if (junctions.length < 40) {
       junctions.push({
         id: 0,
         lat: Number(j.lat.toFixed(6)),
@@ -2010,7 +2056,7 @@ function loadImageWithTimeout(url, timeoutMs = 6000) {
   });
 }
 
-async function buildOsmGridReference(centerLat, centerLon, cfg) {
+async function buildOsmGridReference(centerLat, centerLon, cfg, preferredStreets = []) {
   const { zoom, spanTiles, overpassRadius } = cfg;
   const sizePx = spanTiles * 256; // 1024x1024 at spanTiles=4, 768x768 at spanTiles=3
   const cxTile = lonToTileFloat(centerLon, zoom);
@@ -2035,7 +2081,7 @@ async function buildOsmGridReference(centerLat, centerLon, cfg) {
   // Fetch OSM tiles and Overpass road graph in parallel
   const [tiles, graph] = await Promise.all([
     Promise.all(jobs),
-    fetchOsmRoadGraph(centerLat, centerLon, overpassRadius, meta),
+    fetchOsmRoadGraph(centerLat, centerLon, overpassRadius, meta, preferredStreets),
   ]);
   const loadedCount = tiles.filter((t) => t.img).length;
   if (loadedCount < Math.floor(spanTiles * spanTiles * 0.6)) return null;
@@ -2142,10 +2188,12 @@ function buildVisualGroundPrompt(hasCrop, info, junctions = []) {
 ${junctionBlock}
 OPGAVE:
 1. Tjek om skilteplanen og OpenStreetMap-kortet viser samme område ("mapMatches": true/false).
-2. Find HVER ENESTE fysiske spærring på skilteplanen: rød/hvide O45-spærrebomme, røde afspærringsstreger hen over en vej, eller rundt sort/hvidt vejarbejder-ikon (på NT-kort sidder spærringen på den mørkegrå busrute-streg, IKKE på den røde stiplede omkørsel!).
+2. Find HVER ENESTE fysiske spærring på skilteplanen: rød/hvide O45-spærrebomme (også små bomme med gule lys/prikker eller C21-skilte i den fjerne ende af hovedgaden!), røde afspærringsstreger hen over en vej, eller rundt sort/hvidt vejarbejder-ikon (på NT-kort sidder spærringen på den mørkegrå busrute-streg, IKKE på den røde stiplede omkørsel!).
    - IGNORÉR blå L11/L12 "blind vej"-skilte og gule/grønne/røde stiplede omkørsler — de markerer IKKE selve spærringen!
-3. Match hver O45-bom / spærring NØJAGTIGT over på OpenStreetMap-kortet (sammenlign husnumre, bygninger, rundkørsler, sideveje, søer, kirker og krydsnumre) og aflæs dens nøjagtige (x, y) i 0..1000 i "o45Markers".
-4. Angiv alle fysisk SPÆRREDE vejstrækninger i "closedSegments":
+3. Tjek om SAMTLIGE O45-bomme på skilteplanen ligger synligt inden for OpenStreetMap-kortet:
+   - Hvis en eller flere O45-bomme (fx i den anden ende af en lang hovedgade) ligger UDEN FOR kanten af OpenStreetMap-kortet, MÅ DU IKKE tvinge dem ind på forkerte kryds! Sæt da "needsWiderMap": true og "shiftDirection" til den retning der mangler ("north"|"south"|"east"|"west"|"northeast"|"northwest"|"southeast"|"southwest"); ellers "needsWiderMap": false og "shiftDirection": null.
+4. Match hver O45-bom / spærring NØJAGTIGT over på OpenStreetMap-kortet (sammenlign husnumre, bygninger, rundkørsler, sideveje, søer, kirker og krydsnumre) og aflæs dens nøjagtige (x, y) i 0..1000 i "o45Markers".
+5. Angiv alle fysisk SPÆRREDE vejstrækninger i "closedSegments":
    - VIGTIG REGEL OM "startNode" OG "endNode": Udfyld KUN "startNode" eller "endNode" med et kryds-ID (#), hvis O45-bommen for DEN ende faktisk står LIGE VED dét kryds (inden for ~25 m)!
      * Hvis en O45-bom står MIDT PÅ VEJEN mellem to kryds (fx på en etape ud for et bestemt husnummer som nr. 20 eller nr. 32/36, langt fra nærmeste kryds), SKAL den ende have "startNode": null (eller "endNode": null), og dens præcise [x, y] aflæst fra husnumrene på OpenStreetMap-kortet SKAL stå i "points" (stræk ALDRIG stregen helt ud til et kryds hvor der kun er L11 blind vej!).
      * Når en ende ER ved et kryds (#): sæt "startOpen": true (eller "endOpen": true) hvis selve krydset er ÅBENT for trafik/omkørsel (fx O45-bom lige før en åben hovedvej eller krydsende vej); sæt false hvis selve krydset er fysisk spærret.
@@ -2156,6 +2204,8 @@ OPGAVE:
 Svar KUN med ren JSON:
 {
   "mapMatches": true,
+  "needsWiderMap": false,
+  "shiftDirection": null,
   "o45Markers": [{"label": "præcist vejnavn/kryds fra OpenStreetMap-kortet", "x": 500, "y": 500}],
   "closedSegments": [
     {
@@ -2506,16 +2556,53 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
     centerLon = c.lng;
   }
 
-  const osmGrid = await buildOsmGridReference(centerLat, centerLon, cfg);
+  const preferredStreets = extractPreferredStreets(info);
+  let osmGrid = await buildOsmGridReference(centerLat, centerLon, cfg, preferredStreets);
   if (!osmGrid) return null;
 
-  const ground = await callGeminiVisualGround(localKey, osmGrid, info, onProgress);
+  let ground = await callGeminiVisualGround(localKey, osmGrid, info, onProgress);
+
+  // If Pass 2 reports that part of the closure lies outside (or right at the edge of) the OSM map,
+  // automatically zoom out one level (optionally shifted in shiftDirection) and retry once.
+  const markerNearEdge =
+    Array.isArray(ground?.o45Markers) &&
+    ground.o45Markers.some((m) => {
+      const x = Number(m?.x);
+      const y = Number(m?.y);
+      return Number.isFinite(x) && Number.isFinite(y) && (x < 55 || x > 945 || y < 55 || y > 945);
+    });
+  const wantsWider = Boolean(ground?.needsWiderMap) || (ground?.mapMatches === true && markerNearEdge);
+  if (wantsWider && cfg.zoom >= 16) {
+    const widerZoom = cfg.zoom - 1;
+    const widerCfg =
+      widerZoom === 16
+        ? { zoom: 16, spanTiles: 4, overpassRadius: 700 }
+        : { zoom: 15, spanTiles: 4, overpassRadius: 1100 };
+    let retryLat = centerLat;
+    let retryLon = centerLon;
+    const shiftVec = compassToVec(ground?.shiftDirection);
+    if (shiftVec) {
+      const shiftM = cfg.zoom >= 17 ? 220 : 380;
+      retryLat += (shiftVec[1] * shiftM) / 111320;
+      retryLon += (shiftVec[0] * shiftM) / (111320 * Math.cos((centerLat * Math.PI) / 180));
+    }
+    if (onProgress) onProgress('🗺️ Udvider OpenStreetMap-kortet for at få hele spærringen med...');
+    const widerGrid = await buildOsmGridReference(retryLat, retryLon, widerCfg, preferredStreets);
+    if (widerGrid) {
+      const widerGround = await callGeminiVisualGround(localKey, widerGrid, info, onProgress);
+      if (widerGround && widerGround.mapMatches === true && Array.isArray(widerGround.closedSegments) && widerGround.closedSegments.length) {
+        osmGrid = widerGrid;
+        ground = widerGround;
+      }
+    }
+  }
+
   if (!ground || ground.mapMatches !== true || !Array.isArray(ground.closedSegments) || !ground.closedSegments.length) {
     return null;
   }
 
   const validSegments = [];
-  for (const seg of ground.closedSegments.slice(0, 5)) {
+  for (const seg of ground.closedSegments.slice(0, 10)) {
     const snapped = await buildPreciseSegmentFromGround(seg, osmGrid, ground.o45Markers);
     if (snapped && snapped.length >= 2) {
       const segLen = polyLengthM(snapped, snapped[0][0]);
