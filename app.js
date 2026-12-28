@@ -1460,16 +1460,37 @@ function renderAiBox(info, labelPrefix, locatedVia = '') {
   const signsText = Array.isArray(info.signsFound) && info.signsFound.length ? info.signsFound.join(', ') : '';
   const o45Text =
     Array.isArray(info.closureLocations) && info.closureLocations.length ? info.closureLocations.join(' | ') : '';
+  const headline = info.address || info.closedStreet || info.title || 'Skilteplan';
+  const locSummary = locatedVia ? `📍 ${locatedVia}` : '⚠️ Ikke fundet automatisk — tegn strækningen på kortet';
+  const rows = [
+    info.title ? `<div><b>Plan:</b> ${info.title}</div>` : '',
+    info.address ? `<div><b>Adresse:</b> ${info.address}</div>` : '',
+    o45Text ? `<div><b>O45-spærringer:</b> ${o45Text}</div>` : '',
+    info.closedStreet ? `<div><b>Spærret vej:</b> ${info.closedStreet}</div>` : '',
+    info.closedDescription ? `<div><b>Strækning:</b> ${info.closedDescription}</div>` : '',
+    info.detourDescription ? `<div><b>Omkørsel:</b> ${info.detourDescription}</div>` : '',
+    info.blindVejInfo ? `<div><b>Blind vej:</b> ${info.blindVejInfo}</div>` : '',
+    signsText ? `<div><b>Fundne skilte:</b> ${signsText}</div>` : '',
+    `<div><b>Kortpunkt:</b> ${locSummary}</div>`,
+  ].filter(Boolean);
+
   aiBox.innerHTML = `
-    <strong>${labelPrefix} (${info.title || 'Skilteplan'}):</strong><br/>
-    ${info.address ? `<b>Adresse:</b> ${info.address}<br/>` : ''}
-    ${o45Text ? `<b>O45-spærringer:</b> ${o45Text}<br/>` : ''}
-    ${info.closedStreet ? `<b>Spærret vej:</b> ${info.closedStreet}<br/>` : ''}
-    ${info.closedDescription ? `<b>Strækning:</b> ${info.closedDescription}<br/>` : ''}
-    ${info.detourDescription ? `<b>Omkørsel:</b> ${info.detourDescription}<br/>` : ''}
-    ${info.blindVejInfo ? `<b>Blind vej:</b> ${info.blindVejInfo}<br/>` : ''}
-    ${signsText ? `<b>Fundne skilte:</b> ${signsText}<br/>` : ''}
-    <b>Kortpunkt:</b> ${locatedVia ? `📍 ${locatedVia}` : '⚠️ Ikke fundet automatisk — tegn strækningen på kortet'}
+    <details class="ai-details">
+      <summary title="Klik for at se alle detaljer fra AI-aflæsningen">
+        <div class="ai-summary-main">
+          <span class="ai-summary-title">${labelPrefix.split(' ')[0]} ${headline}</span>
+          <span class="ai-summary-sub">${locSummary}</span>
+        </div>
+        <span class="ai-summary-toggle">
+          <span class="ai-toggle-more">Detaljer</span>
+          <span class="ai-toggle-less">Skjul</span>
+          <span class="ai-summary-chev">▾</span>
+        </span>
+      </summary>
+      <div class="ai-details-body">
+        ${rows.join('')}
+      </div>
+    </details>
   `;
   aiBox.classList.remove('hidden');
   $('ai-learn-box').classList.remove('hidden');
