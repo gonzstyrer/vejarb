@@ -426,6 +426,7 @@ async function findIntersectionViaOSRM(roadA, roadB, segsA, segsB, anchorPt = nu
   pairsToTry.push([bestPair[0], bestPair[1]], [bestPair[1], bestPair[0]]);
 
   let bestHit = null;
+  let bestBridgeHit = null;
   for (const [p1, p2] of pairsToTry) {
     try {
       const controller = new AbortController();
@@ -462,11 +463,27 @@ async function findIntersectionViaOSRM(roadA, roadB, segsA, segsB, anchorPt = nu
           }
           break;
         }
+        // Fallback for renamed through-road (e.g. Søndergade -> Tårsvej -> Vaskerivej):
+        // pick the exact junction where side-road roadB meets the connecting road
+        if (!bestHit && i >= 2 && prev.distance < 350) {
+          let bridgeLoc = null;
+          if (matches(steps[i - 2].name, targetA) && matches(curr.name, targetB)) {
+            bridgeLoc = curr.maneuver?.location;
+          } else if (matches(steps[i - 2].name, targetB) && matches(curr.name, targetA)) {
+            bridgeLoc = prev.maneuver?.location;
+          }
+          if (Array.isArray(bridgeLoc) && bridgeLoc.length === 2) {
+            const cand = { lat: bridgeLoc[1], lon: bridgeLoc[0] };
+            if (!bestBridgeHit || (anchorPt && distMeters(cand, anchorPt) < distMeters(bestBridgeHit, anchorPt))) {
+              bestBridgeHit = cand;
+            }
+          }
+        }
       }
       if (bestHit && anchorPt && distMeters(bestHit, anchorPt) < 250) return bestHit;
     } catch {}
   }
-  return bestHit;
+  return bestHit || bestBridgeHit;
 }
 
 async function geocodeIntersectionOSM(roadA, roadB, cityHint = '', anchorPt = null) {
