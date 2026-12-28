@@ -24,6 +24,7 @@ const state = {
   cropBase64: null,
   cropMime: null,
   extractedText: '',
+  fileName: '',
   pdfCoords: null,
   aiInfo: null,
 };
@@ -182,23 +183,48 @@ async function geocodeAddressPhoton(query) {
   return null;
 }
 
-async function geocodeAddressNominatim(query) {
+async function geocodeAddressNominatim(query, anchorPt = null) {
   const q = (query || '').trim();
   if (!q) return null;
   try {
     const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&limit=1&q=${encodeURIComponent(q)}`,
+      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=dk&addressdetails=1&limit=5&q=${encodeURIComponent(q)}`,
       { headers: { accept: 'application/json' } }
     );
     if (!res.ok) return null;
-    const items = await res.json();
-    if (items.length && Number.isFinite(Number(items[0].lat)) && Number.isFinite(Number(items[0].lon))) {
-      return {
-        lat: Number(items[0].lat),
-        lon: Number(items[0].lon),
-        label: items[0].display_name || q,
-      };
+    const items = (await res.json()).filter(
+      (it) => Number.isFinite(Number(it.lat)) && Number.isFinite(Number(it.lon))
+    );
+    if (!items.length) return null;
+
+    const mainPart = q.split(',')[0].trim();
+    const hnMatch = mainPart.match(/\s(\d+[a-z]?)$/i);
+    let chosen = items[0];
+    if (hnMatch) {
+      const wantedHn = hnMatch[1].toLowerCase();
+      const exactHn = items.find((it) => String(it.address?.house_number || '').toLowerCase() === wantedHn);
+      if (exactHn) {
+        chosen = exactHn;
+      } else if (anchorPt) {
+        chosen = [...items].sort(
+          (a, b) =>
+            distMeters({ lat: Number(a.lat), lon: Number(a.lon) }, anchorPt) -
+            distMeters({ lat: Number(b.lat), lon: Number(b.lon) }, anchorPt)
+        )[0];
+      }
+    } else if (anchorPt) {
+      chosen = [...items].sort(
+        (a, b) =>
+          distMeters({ lat: Number(a.lat), lon: Number(a.lon) }, anchorPt) -
+          distMeters({ lat: Number(b.lat), lon: Number(b.lon) }, anchorPt)
+      )[0];
     }
+
+    return {
+      lat: Number(chosen.lat),
+      lon: Number(chosen.lon),
+      label: chosen.display_name || q,
+    };
   } catch {}
   return null;
 }
@@ -268,6 +294,7 @@ async function fetchNominatimRoadSegments(query, nearPt = null) {
         }
       });
       if (segs.length) {
+        if (!highways.length) segs._nonHighway = true;
         roadSegCache.set(cacheKey, segs);
         return segs;
       }
@@ -427,14 +454,18 @@ async function geocodeIntersectionOSM(roadA, roadB, cityHint = '', anchorPt = nu
   if (!segsA.length) return null;
   let segsB = await fetchNominatimRoadSegments(qB);
   const refA = { lat: segsA[0][0][0], lon: segsA[0][0][1] };
-  const nearRefA = (segs) => segs.filter(([p1]) => distMeters({ lat: p1[0], lon: p1[1] }, refA) < 12000);
+  const nearRefA = (segs) => {
+    const filtered = segs.filter(([p1]) => distMeters({ lat: p1[0], lon: p1[1] }, refA) < 12000);
+    if (segs._nonHighway) filtered._nonHighway = true;
+    return filtered;
+  };
   segsB = nearRefA(segsB);
 
   // If roadB crosses a postal code border (e.g. 9490 Pandrup -> 9492 Blokhus), search inside bounded viewbox around roadA
   if (!segsB.length && cityHint) {
     segsB = nearRefA(await fetchNominatimRoadSegments(roadB, refA));
   }
-  let usedPlaceFallback = false;
+  let usedPlaceFallback = Boolean(segsB._nonHighway);
   if (!segsB.length) {
     const strippedB = roadB.replace(/(?:vej|gade|all[eé]|stræde|stien|vænget)$/i, '').trim();
     if (strippedB && strippedB.length >= 3 && strippedB !== roadB) {
@@ -659,7 +690,7 @@ async function geocodeSingleQuery(q, cityPart = '', anchorPt = null) {
     }
   }
 
-  const osmHit = await geocodeAddressNominatim(full);
+  const osmHit = await geocodeAddressNominatim(full, anchorPt);
   if (osmHit) return { ...osmHit, via: 'OpenStreetMap' };
   const photonHit = await geocodeAddressPhoton(full);
   if (photonHit) return { ...photonHit, via: 'Photon' };
@@ -895,6 +926,7 @@ async function handleFile(file) {
   $('ai-learn-box').classList.add('hidden');
   $('crop-preview-box').classList.add('hidden');
   state.extractedText = '';
+  state.fileName = file.name || '';
   state.pdfCoords = null;
   state.pdfPage = null;
   state.previewDataUrl = null;
@@ -1000,7 +1032,13 @@ async function runAiAnalysis(localKey) {
   aiBox.classList.remove('hidden');
   aiBox.classList.add('is-loading');
   const extraInfo = $('extra-info-input')?.value.trim() || '';
-  const combinedText = [state.extractedText, extraInfo ? `Ekstra info: ${extraInfo}` : ''].filter(Boolean).join('\n');
+  const combinedText = [
+    state.fileName ? `Filnavn: ${state.fileName}` : '',
+    state.extractedText,
+    extraInfo ? `Ekstra info: ${extraInfo}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
   try {
     let info;
     if (state.hasServerApi) {
@@ -1141,7 +1179,12 @@ const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekend
 - HØJESTE PRIORITET — SKILTETS FAKTISKE PLACERING & PIL: Ignorér vejnavnet i projektets overskrift/titel, når du bestemmer "closedStreet" og "closureLocations"! Brug kun tegningshovedet/titlen til at finde BY og POSTNUMMER. Kig i stedet visuelt på selve kortet efter hvert O45- og C21-skilt, følg den tynde streg/pil fra skiltet ind på den konkrete vej, og aflæs vejnavnet langs PRÆCIS dén vej + de krydsende veje ved skiltet.
 - O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! TÆL HVER ENESTE rød/hvide O45-bom på kortet — både vandrette og lodrette — OGSÅ hvis en O45-bom står lige under en gul F14-pil eller ved et vejnummer (fx "[585]") uden vejnavn lige ved siden af (følg i så fald vejnummeret/hovedvejen ud på hele planen for at finde vejnavnet, fx "Gærumvej"). Skriv alle O45-steder i "closureLocations".
 - ÅBENT VS. LUKKET KRYDS ("closedIntersections"): Hvis der kun står ÉN O45-bom på sidevejen før en hovedvej (fx på L.P. Houmøllers Vej før Gærumvej, eller på Rimmensgade før Rådhus Allé), er hovedvejen ÅBEN og skal IKKE i "closedIntersections". Hvis der derimod står TO O45-bomme i vinkel/på flere sider af selve krydset (fx både på tværvejen Elias Andersens Vej OG på L.P. Houmøllers Vej ved/syd for krydset), er SELVE KRYDSET spærret — skriv da krydset i "closedIntersections"!
-- RUNDT VEJARBEJDER-IKON (fx på NT-omlægningskort): Et rundt hvidt skilt med sort cirkel og en sort figur der graver med en skovl (ofte sammen med en rød/hvid spærrebom direkte på vejen) markerer PRÆCIS hvor spærringen/vejarbejdet er! Aflæs hvilket vejstykke det runde vejarbejder-ikon sidder på, og angiv de nærmeste RIGTIGE kryds på begge sider af ikonet (eller nærmeste husnummer/sted) i "closureLocations". Skriv KUN "Vej A & Vej B" hvis de to veje faktisk krydser hinanden på kortet (opfind ikke kryds med nærliggende landsbynavne).
+- RUNDT VEJARBEJDER-IKON & NT-OMLÆGNINGSKORT (NT-logo / MapCentia):
+  * Et rundt hvidt skilt med sort cirkel og en sort figur der graver med en skovl (ofte sammen med 1-2 rød/hvide O45-spærrebomme direkte på vejen) markerer PRÆCIS hvor spærringen/vejarbejdet er!
+  * Små grå tal-skjolde på kortet (fx [158], [200], [81]) og tal forrest i filnavnet (fx "158 Jyllandsvej.pdf", "81_Thomas Morilds Vej.pdf") er BUSRUTENUMRE — de må ALDRIG bruges som husnummer!
+  * Den mørkegrå/sorte streg er busrutens normale rute, og den røde stiplede streg er omkørslen. Spærrebommene og vejarbejder-ikonet sidder direkte på den spærrede strækning af den mørkegrå rute-streg.
+  * Pas særligt på PARALLELLE HOVEDVEJE (fx Mariagervej ved siden af Jyllandsvej): Tjek nøje hvilken af de parallelle veje den mørkegrå streg + spærrebommene faktisk ligger på (sammenhold vejnavnet langs den grå streg, omkørslen, søer/bassiner/kvarternavne og filnavnet — et vejnavn i filnavnet på et NT-kort er et stærkt hint til den spærrede vej, som du skal verificere visuelt mod kortet).
+  * Brug KUN husnumre i "closureLocations" hvis et husnummer rent faktisk står trykt på en bygning/parcel i selve kortet (aldrig busrutenumre eller gæt!). Hvis der ikke står husnumre ved O45-bommen, skriv i stedet de nærmeste RIGTIGE kryds eller nærmeste kvarter/stednavn langs selve den spærrede vej (fx "Jyllandsvej & Kirkedal, 9500 Hobro" eller "Jyllandsvej & Mariagervej, 9500 Hobro"). Skriv KUN "Vej A & Vej B" hvis Vej B faktisk møder eller ligger direkte ved den spærrede vej (aldrig en sidevej til en parallel hovedvej).
 - C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller rød markering = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
 - L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
 - O41 / gule skilte med sort pil eller gul linje = OMKØRSEL ("detourDescription") — må IKKE forveksles med selve spærringen.
@@ -1171,6 +1214,7 @@ $('btn-copy-copilot-prompt').addEventListener('click', async () => {
   const lessonsBlock = getAiLessonsPromptBlock();
   const fullPrompt = [
     COPILOT_PROMPT,
+    state.fileName ? `Filnavn: ${state.fileName}` : '',
     lessonsBlock,
     extraInfo ? `Yderligere info: ${extraInfo}` : '',
   ]
@@ -1341,6 +1385,7 @@ $('btn-clear-file').addEventListener('click', (e) => {
   $('ai-action-row').classList.add('hidden');
   $('crop-preview-box').classList.add('hidden');
   state.imageBase64 = null;
+  state.fileName = '';
   state.previewDataUrl = null;
   state.pdfPage = null;
   state.cropBase64 = null;
