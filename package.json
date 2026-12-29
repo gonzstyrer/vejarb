@@ -1,10 +1,13 @@
 {
-  "name": "vejarb",
-  "version": "1.0.0",
+  "name": "vejarb2",
+  "version": "2.0.0",
   "description": "Tjek om busruter påvirkes af vejarbejde ud fra skilteplan (PDF/billede) og Rejseplanen.",
+  "type": "module",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node tests/run-tests.mjs",
+    "test:live": "node tests/run-tests.mjs --live"
   },
   "engines": {
     "node": ">=18.0.0"

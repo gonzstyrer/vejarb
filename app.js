@@ -1,24 +1,69 @@
-// vejarb — Frontend app (virker både via server.js og direkte på GitHub Pages)
+// vejarb2 — Frontend app (virker både via server.js og direkte på GitHub Pages)
+
+import {
+  escapeHtml,
+  getSafeRawPreviewMime,
+  isSafePreviewDataUrl,
+  buildAnalyzePlanPrompt,
+  buildCopilotPrompt,
+  buildVisualGroundPrompt,
+  callGeminiGenerate,
+  formatUsageSummary,
+} from './shared-ai.js?v=20261229r';
+import {
+  toMetersXY,
+  polyLengthM,
+  trimPolyEnd,
+  trimOsrmRouteToPreferredRoad,
+  checkRoutesShared,
+} from './shared-routes.js?v=20261229o';
 
 const GEMINI_KEY_STORAGE = 'vejarb_gemini_key';
+const GEMINI_FALLBACK_KEY_STORAGE = 'vejarb_gemini_fallback_key';
+const AI_MODE_STORAGE = 'vejarb_ai_mode';
+const CORRECTIONS_STORAGE = 'vejarb_saved_corrections';
+const MAX_SAVED_CORRECTIONS = 100;
+const MAX_PLANS = 6;
 const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.min.mjs';
 const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.worker.min.mjs';
 
 const $ = (id) => document.getElementById(id);
 
+function getAiMode() {
+  try {
+    const v = localStorage.getItem(AI_MODE_STORAGE);
+    if (v === 'pro' || v === 'balanced' || v === 'flash') return v;
+  } catch {}
+  return 'pro';
+}
+
 const state = {
   lat: 56.691532,
   lon: 9.920588,
   drawMode: null, // 'closure' | 'detour' | null
+  drawingExtraIdx: -1,
+  manualSnapSeq: 0,
+  lastOsmWays: [],
   closurePts: [],
   extraClosureSegments: [],
   detourPts: [],
+  closureSource: 'manual', // 'manual' | 'ai-osm' | 'ai-coarse' | 'copilot'
+  closureConfirmed: true,
+  groundWarning: '',
+  aiBaseline: null,
+  aiCorrectionDirty: false,
+  aiCorrectionSavedId: null,
+  aiCorrectionSavedDirty: false,
   hasServerApi: false,
   hasServerGeminiKey: false,
   lastResult: null,
+  plans: [],
+  activePlanIdx: 0,
   imageBase64: null,
   imageMime: null,
   previewDataUrl: null,
+  fileObjectUrl: null,
+  isSplitCompare: false,
   pdfPage: null,
   cropBase64: null,
   cropMime: null,
@@ -67,6 +112,356 @@ function setCenter(lat, lon, pan = true) {
   if (pan) map.setView([state.lat, state.lon], Math.max(map.getZoom(), 15));
 }
 
+function updateClosureConfirmUI() {
+  const box = $('closure-confirm-box');
+  const statusEl = $('closure-confirm-status');
+  const btnCheck = $('btn-check');
+  if (btnCheck) {
+    btnCheck.disabled = false;
+    btnCheck.title = '';
+  }
+  if (!box || !statusEl) return;
+
+  const isWarning =
+    state.closureSource !== 'manual' &&
+    !state.closureConfirmed &&
+    (Boolean(state.groundWarning) || state.closureSource === 'ai-coarse' || state.aiInfo?.confidence === 'low');
+
+  if (!isWarning) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  if (state.groundWarning) {
+    statusEl.textContent = `⚠️ ${state.groundWarning} — tilret evt. den røde streg på kortet før rutetjek.`;
+  } else {
+    statusEl.textContent = '⚠️ AI er usikker på placeringen — tjek eller tilret evt. den røde streg på kortet.';
+  }
+
+  box.classList.remove('hidden');
+  box.classList.add('is-warning');
+}
+
+function markClosureManuallyConfirmed() {
+  if (state.closureSource !== 'manual' && !state.closureConfirmed) {
+    state.closureConfirmed = true;
+    updateClosureConfirmUI();
+  }
+  if (state.aiBaseline) {
+    state.aiCorrectionDirty = true;
+    if (state.aiCorrectionSavedId) state.aiCorrectionSavedDirty = true;
+    updateCorrectionSaveUI();
+  }
+}
+
+function loadSavedCorrections() {
+  try {
+    const raw = localStorage.getItem(CORRECTIONS_STORAGE);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSavedCorrections(list) {
+  try {
+    localStorage.setItem(CORRECTIONS_STORAGE, JSON.stringify(list.slice(0, MAX_SAVED_CORRECTIONS)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function cloneSegments(segs) {
+  return (segs || [])
+    .filter((s) => Array.isArray(s) && s.length >= 2)
+    .map((s) => s.map((pt) => [Number(pt[0].toFixed(6)), Number(pt[1].toFixed(6))]));
+}
+
+function totalSegmentsMeters(segs) {
+  let sum = 0;
+  for (const s of segs || []) {
+    if (Array.isArray(s) && s.length >= 2) {
+      sum += polyLengthM(s, s[0][0]);
+    }
+  }
+  return Math.round(sum);
+}
+
+function computeCorrectionDiff(beforeSegs, afterSegs) {
+  const beforeCount = beforeSegs.length;
+  const afterCount = afterSegs.length;
+  const beforeM = totalSegmentsMeters(beforeSegs);
+  const afterM = totalSegmentsMeters(afterSegs);
+  const deltaCount = afterCount - beforeCount;
+  const deltaMeters = afterM - beforeM;
+
+  // Estimate largest endpoint shift between before and after endpoints
+  const endpointsOf = (segs) => segs.flatMap((s) => (s.length >= 2 ? [s[0], s[s.length - 1]] : []));
+  const bEnds = endpointsOf(beforeSegs);
+  const aEnds = endpointsOf(afterSegs);
+  let maxEndpointShiftM = 0;
+  if (bEnds.length && aEnds.length) {
+    const refLat = bEnds[0][0];
+    const distPts = (p1, p2) => {
+      const [ax, ay] = toMetersXY(p1[0], p1[1], refLat);
+      const [bx, by] = toMetersXY(p2[0], p2[1], refLat);
+      return Math.hypot(ax - bx, ay - by);
+    };
+    for (const p of aEnds) {
+      const dMin = Math.min(...bEnds.map((q) => distPts(p, q)));
+      if (dMin > maxEndpointShiftM) maxEndpointShiftM = dMin;
+    }
+    for (const p of bEnds) {
+      const dMin = Math.min(...aEnds.map((q) => distPts(p, q)));
+      if (dMin > maxEndpointShiftM) maxEndpointShiftM = dMin;
+    }
+  }
+  maxEndpointShiftM = Math.round(maxEndpointShiftM);
+
+  const parts = [];
+  if (deltaCount > 0) parts.push(`+${deltaCount} ${deltaCount === 1 ? 'stykke' : 'stykker'}`);
+  else if (deltaCount < 0) parts.push(`${deltaCount} ${deltaCount === -1 ? 'stykke' : 'stykker'}`);
+  if (Math.abs(deltaMeters) >= 3) parts.push(`${deltaMeters > 0 ? '+' : ''}${deltaMeters} m`);
+  if (!parts.length && maxEndpointShiftM >= 2) parts.push(`Flyttet ~${maxEndpointShiftM} m`);
+  const summaryText = parts.length ? parts.join(' · ') : 'Finjusteret';
+
+  return { beforeCount, afterCount, deltaCount, beforeM, afterM, deltaMeters, maxEndpointShiftM, summaryText };
+}
+
+function resetAiBaseline() {
+  state.aiBaseline = null;
+  state.aiCorrectionDirty = false;
+  state.aiCorrectionSavedId = null;
+  state.aiCorrectionSavedDirty = false;
+  const noteInput = $('correction-note-input');
+  if (noteInput) noteInput.value = '';
+  updateCorrectionSaveUI();
+}
+
+function captureAiBaseline(info, groundMeta = null) {
+  const segs = cloneSegments(getAllClosureSegments());
+  state.aiBaseline = {
+    capturedAt: new Date().toISOString(),
+    fileName: state.fileName || '',
+    address: info?.address || info?.closedStreet || info?.title || '',
+    closedStreet: info?.closedStreet || '',
+    closedDescription: info?.closedDescription || '',
+    o45Locations: Array.isArray(info?.closureLocations) ? [...info.closureLocations] : [],
+    models: {
+      pass1: info?._model || null,
+      pass2: info?._pass2Model || null,
+      aiMode: getAiMode(),
+    },
+    closureSource: state.closureSource,
+    groundWarning: state.groundWarning || '',
+    groundNotes: groundMeta?.notes || '',
+    o45Markers: Array.isArray(groundMeta?.o45Markers) ? groundMeta.o45Markers.slice(0, 20) : [],
+    segments: segs,
+    totalMeters: totalSegmentsMeters(segs),
+  };
+  state.aiCorrectionDirty = false;
+  state.aiCorrectionSavedId = null;
+  state.aiCorrectionSavedDirty = false;
+  const noteInput = $('correction-note-input');
+  if (noteInput) noteInput.value = '';
+  updateCorrectionSaveUI();
+}
+
+function updateCorrectionSaveUI() {
+  const box = $('correction-save-box');
+  const badge = $('correction-diff-badge');
+  const btn = $('btn-save-correction');
+  if (!box || !badge || !btn) return;
+
+  const afterSegs = cloneSegments(getAllClosureSegments());
+  if (!state.aiBaseline || !state.aiCorrectionDirty || !afterSegs.length) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  const diff = computeCorrectionDiff(state.aiBaseline.segments, afterSegs);
+  badge.textContent = diff.summaryText;
+  box.classList.remove('hidden');
+
+  const savedClean = Boolean(state.aiCorrectionSavedId) && !state.aiCorrectionSavedDirty;
+  box.classList.toggle('is-saved', savedClean);
+  if (savedClean) {
+    const count = loadSavedCorrections().length;
+    btn.textContent = `✅ Gemt (${count} i alt)`;
+  } else if (state.aiCorrectionSavedId) {
+    btn.textContent = '💾 Opdatér rettelse';
+  } else {
+    btn.textContent = '💾 Gem rettelse';
+  }
+}
+
+function summarizeRoutesForCorrection(result) {
+  if (!result || !Array.isArray(result.routes)) return null;
+  const byImpact = (imp) => [
+    ...new Set(result.routes.filter((r) => r.impact === imp).map((r) => r.line).filter(Boolean)),
+  ];
+  return {
+    direct: byImpact('direct'),
+    detour: byImpact('detour'),
+    unaffected: byImpact('unaffected'),
+  };
+}
+
+function saveCurrentCorrection() {
+  if (!state.aiBaseline) return;
+  const afterSegs = cloneSegments(getAllClosureSegments());
+  if (!afterSegs.length) {
+    setStatus('Tegn mindst én spærret strækning før du gemmer rettelsen.', true);
+    return;
+  }
+  const diff = computeCorrectionDiff(state.aiBaseline.segments, afterSegs);
+  const note = ($('correction-note-input')?.value || '').trim();
+  const list = loadSavedCorrections();
+  const id = state.aiCorrectionSavedId || `corr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const entry = {
+    id,
+    savedAt: new Date().toISOString(),
+    fileName: state.aiBaseline.fileName || state.fileName || '',
+    address: state.aiBaseline.address || state.currentAddress || '',
+    closedStreet: state.aiBaseline.closedStreet || '',
+    models: state.aiBaseline.models,
+    closureSourceBefore: state.aiBaseline.closureSource,
+    groundWarning: state.aiBaseline.groundWarning,
+    note,
+    aiBefore: {
+      o45Locations: state.aiBaseline.o45Locations,
+      closedDescription: state.aiBaseline.closedDescription,
+      groundNotes: state.aiBaseline.groundNotes,
+      o45Markers: state.aiBaseline.o45Markers,
+      segments: state.aiBaseline.segments,
+      totalMeters: state.aiBaseline.totalMeters,
+    },
+    userAfter: {
+      segments: afterSegs,
+      totalMeters: diff.afterM,
+    },
+    diffSummary: {
+      beforeCount: diff.beforeCount,
+      afterCount: diff.afterCount,
+      deltaCount: diff.deltaCount,
+      deltaMeters: diff.deltaMeters,
+      maxEndpointShiftM: diff.maxEndpointShiftM,
+      summaryText: diff.summaryText,
+    },
+    affectedRoutes: summarizeRoutesForCorrection(state.lastResult),
+  };
+
+  const existingIdx = list.findIndex((item) => item.id === id);
+  if (existingIdx >= 0) {
+    list[existingIdx] = entry;
+  } else {
+    list.unshift(entry);
+  }
+  if (!saveSavedCorrections(list)) {
+    setStatus('Kunne ikke gemme rettelsen i browserens lager (localStorage fuldt eller blokeret).', true);
+    return;
+  }
+  state.aiCorrectionSavedId = id;
+  state.aiCorrectionSavedDirty = false;
+  updateCorrectionSaveUI();
+  renderCorrectionsList();
+  setStatus(`Rettelse gemt (${list.length} i alt). Du kan se og eksportere dem under Indstillinger.`);
+}
+
+function attachRoutesToSavedCorrection(result) {
+  if (!state.aiCorrectionSavedId || !result) return;
+  const list = loadSavedCorrections();
+  const idx = list.findIndex((item) => item.id === state.aiCorrectionSavedId);
+  if (idx < 0) return;
+  list[idx].affectedRoutes = summarizeRoutesForCorrection(result);
+  saveSavedCorrections(list);
+}
+
+function renderCorrectionsList() {
+  const listEl = $('corrections-list');
+  const countEl = $('corrections-count');
+  const exportBtn = $('btn-export-corrections');
+  const clearBtn = $('btn-clear-corrections');
+  if (!listEl || !countEl) return;
+
+  const list = loadSavedCorrections();
+  countEl.textContent = String(list.length);
+  if (exportBtn) exportBtn.disabled = list.length === 0;
+  if (clearBtn) clearBtn.disabled = list.length === 0;
+
+  if (!list.length) {
+    listEl.innerHTML =
+      '<div class="corrections-empty">Ingen gemte rettelser endnu. Ret en AI-spærring på kortet og klik "💾 Gem rettelse" i Trin 2.</div>';
+    return;
+  }
+
+  listEl.innerHTML = list
+    .map((item) => {
+      const title = item.address || item.fileName || 'Unavngivet plan';
+      const dateStr = item.savedAt
+        ? new Date(item.savedAt).toLocaleString('da-DK', {
+            day: '2-digit',
+            month: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+        : '';
+      const diffTxt = item.diffSummary?.summaryText || '';
+      const filePart = item.fileName && item.fileName !== title ? ` · ${item.fileName}` : '';
+      const meta = [dateStr, diffTxt].filter(Boolean).join(' · ') + filePart;
+      const noteHtml = item.note ? `<div class="correction-item-note">“${escapeHtml(item.note)}”</div>` : '';
+      return `
+        <div class="correction-item" data-corr-id="${escapeHtml(item.id)}">
+          <div class="correction-item-main">
+            <div class="correction-item-title" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
+            <div class="correction-item-meta">${escapeHtml(meta)}</div>
+            ${noteHtml}
+          </div>
+          <button type="button" class="btn-icon-del" data-del-corr="${escapeHtml(item.id)}" title="Slet denne rettelse" aria-label="Slet rettelse">🗑️</button>
+        </div>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('[data-del-corr]').forEach((delBtn) => {
+    delBtn.addEventListener('click', () => {
+      const targetId = delBtn.getAttribute('data-del-corr');
+      const next = loadSavedCorrections().filter((item) => item.id !== targetId);
+      saveSavedCorrections(next);
+      if (state.aiCorrectionSavedId === targetId) {
+        state.aiCorrectionSavedId = null;
+        state.aiCorrectionSavedDirty = false;
+        updateCorrectionSaveUI();
+      }
+      renderCorrectionsList();
+    });
+  });
+}
+
+function exportSavedCorrections() {
+  const list = loadSavedCorrections();
+  if (!list.length) return;
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    version: 1,
+    count: list.length,
+    corrections: list,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const day = new Date().toISOString().slice(0, 10);
+  a.href = url;
+  a.download = `vejarb2-rettelser-${day}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  setStatus(`Eksporterede ${list.length} gemte rettelser til JSON.`);
+}
+
 function getAllClosureSegments() {
   const segs = [];
   if (state.closurePts.length >= 2) segs.push(state.closurePts);
@@ -76,15 +471,122 @@ function getAllClosureSegments() {
   return segs;
 }
 
+function deleteClosureSegment(isPrimary, extraIdx = -1) {
+  if (isPrimary) {
+    if (state.extraClosureSegments.length > 0) {
+      state.closurePts = state.extraClosureSegments.shift();
+      const mid = state.closurePts[Math.floor(state.closurePts.length / 2)];
+      if (mid) setCenter(mid[0], mid[1], false);
+    } else {
+      state.closurePts = [];
+    }
+  } else if (extraIdx >= 0 && extraIdx < state.extraClosureSegments.length) {
+    state.extraClosureSegments.splice(extraIdx, 1);
+  }
+  map.closePopup();
+  markClosureManuallyConfirmed();
+  redrawUserLines();
+  const remaining = getAllClosureSegments().length;
+  setStatus(
+    remaining > 0
+      ? `Spærret strækning slettet (${remaining} tilbage).`
+      : 'Spærret strækning slettet.'
+  );
+}
+
+function isReasonableManualSnap(snapped, pA, pB, directDist) {
+  if (!Array.isArray(snapped) || snapped.length < 2) return false;
+  const maxLen = Math.max(directDist * 1.75, directDist + 110);
+  const len = polyLengthM(snapped, pA.lat);
+  if (len > maxLen) return false;
+  const startShift = distMeters(pA, { lat: snapped[0][0], lon: snapped[0][1] });
+  const endShift = distMeters(pB, { lat: snapped[snapped.length - 1][0], lon: snapped[snapped.length - 1][1] });
+  return startShift <= 45 && endShift <= 45;
+}
+
+async function snapManualPairToRoad(ptA, ptB) {
+  const pA = { lat: ptA[0], lon: ptA[1] };
+  const pB = { lat: ptB[0], lon: ptB[1] };
+  const direct = distMeters(pA, pB);
+  if (direct < 5 || direct > 12000) return [ptA, ptB];
+
+  // 1. Instant undirected OSM graph snap (ignores one-way restrictions) if cached for this area
+  if (Array.isArray(state.lastOsmWays) && state.lastOsmWays.length) {
+    const osmPath = routeBetweenPtsOnOsmWays(pA, pB, state.lastOsmWays, '');
+    if (isReasonableManualSnap(osmPath, pA, pB, direct)) {
+      return osmPath;
+    }
+  }
+
+  // 2. Fallback: bidirectional OSRM driving route (works anywhere in Denmark)
+  const osrmPath = await snapClosureLineToRoad([pA, pB], 12000);
+  if (isReasonableManualSnap(osrmPath, pA, pB, direct)) {
+    return osrmPath;
+  }
+  return [ptA, ptB];
+}
+
+async function snapManualSegmentToRoad(rawPts) {
+  if (!Array.isArray(rawPts) || rawPts.length < 2) return rawPts;
+  // Deduplicate near-identical clicks (e.g. from double-click finish)
+  const clean = [rawPts[0]];
+  for (let i = 1; i < rawPts.length; i++) {
+    const prev = clean[clean.length - 1];
+    const d = distMeters({ lat: prev[0], lon: prev[1] }, { lat: rawPts[i][0], lon: rawPts[i][1] });
+    if (d >= 4 || i === rawPts.length - 1) clean.push(rawPts[i]);
+  }
+  if (clean.length < 2) return rawPts;
+  if (clean.length === 2) return snapManualPairToRoad(clean[0], clean[1]);
+
+  const stitched = [];
+  for (let i = 0; i < clean.length - 1; i++) {
+    const leg = await snapManualPairToRoad(clean[i], clean[i + 1]);
+    if (!stitched.length) stitched.push(...leg);
+    else stitched.push(...leg.slice(1));
+  }
+  return stitched.length >= 2 ? stitched : clean;
+}
+
+async function snapClosureSegmentInPlace(isPrimary, extraIdx = -1) {
+  const getSeg = () => (isPrimary ? state.closurePts : state.extraClosureSegments[extraIdx]);
+  const setSeg = (v) => {
+    if (isPrimary) state.closurePts = v;
+    else if (extraIdx >= 0 && extraIdx < state.extraClosureSegments.length) state.extraClosureSegments[extraIdx] = v;
+  };
+  const before = getSeg();
+  if (!Array.isArray(before) || before.length < 2) return;
+  const beforeCopy = before.map((p) => [p[0], p[1]]);
+  const token = ++state.manualSnapSeq;
+
+  const snapped = await snapManualSegmentToRoad(beforeCopy);
+  if (token !== state.manualSnapSeq) return;
+  const current = getSeg();
+  if (!Array.isArray(current) || current.length !== beforeCopy.length) return;
+  const sameStart = current[0][0] === beforeCopy[0][0] && current[0][1] === beforeCopy[0][1];
+  const sameEnd =
+    current[current.length - 1][0] === beforeCopy[beforeCopy.length - 1][0] &&
+    current[current.length - 1][1] === beforeCopy[beforeCopy.length - 1][1];
+  if (!sameStart || !sameEnd) return;
+
+  setSeg(snapped);
+  redrawUserLines();
+  if (isPrimary && snapped.length >= 2) {
+    const mid = snapped[Math.floor(snapped.length / 2)];
+    if (mid) setCenter(mid[0], mid[1], false);
+  }
+  updateCorrectionSaveUI();
+}
+
 function redrawUserLines() {
   layerDraw.clearLayers();
 
-  const drawSegmentWithHandles = (getSeg, setSeg, isPrimary) => {
+  const drawSegmentWithHandles = (getSeg, setSeg, isPrimary, extraIdx = -1) => {
     const seg = getSeg();
     if (!seg || !seg.length) return;
     let polyHalo = null;
     let polyBase = null;
     let polyStripe = null;
+    let polyHit = null;
     if (seg.length > 1) {
       polyHalo = L.polyline(seg, {
         pane: 'closurePane',
@@ -109,6 +611,40 @@ function redrawUserLines() {
         opacity: 1,
         interactive: false,
       }).addTo(layerDraw);
+      polyHit = L.polyline(seg, {
+        pane: 'closurePane',
+        color: '#dc2626',
+        weight: 16,
+        opacity: 0,
+        interactive: true,
+      })
+        .addTo(layerDraw)
+        .bindTooltip('Klik for at slette denne strækning', { sticky: true, direction: 'top', offset: [0, -10] });
+      polyHit.on('click', (e) => {
+        if (state.drawMode) return;
+        L.DomEvent.stopPropagation(e);
+        const cur = getSeg();
+        const lenM = cur.length >= 2 ? Math.round(polyLengthM(cur, cur[0][0])) : 0;
+        const wrap = document.createElement('div');
+        wrap.className = 'seg-popup';
+        const title = document.createElement('div');
+        title.className = 'seg-popup-title';
+        title.textContent = lenM ? `Spærret strækning (${lenM} m)` : 'Spærret strækning';
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn-delete-seg';
+        delBtn.textContent = '🗑️ Slet dette stykke';
+        delBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          deleteClosureSegment(isPrimary, extraIdx);
+        });
+        wrap.appendChild(title);
+        wrap.appendChild(delBtn);
+        L.popup({ closeButton: true, offset: [0, -6] })
+          .setLatLng(e.latlng)
+          .setContent(wrap)
+          .openOn(map);
+      });
     }
     const handleIndices = seg.length <= 2 ? seg.map((_, i) => i) : [0, seg.length - 1];
     handleIndices.forEach((origIdx) => {
@@ -144,12 +680,16 @@ function redrawUserLines() {
         if (polyHalo) polyHalo.setLatLngs(cur);
         if (polyBase) polyBase.setLatLngs(cur);
         if (polyStripe) polyStripe.setLatLngs(cur);
+        if (polyHit) polyHit.setLatLngs(cur);
       });
       handle.on('dragend', () => {
-        if (!isPrimary) return;
+        markClosureManuallyConfirmed();
         const cur = getSeg();
-        const mid = cur[Math.floor(cur.length / 2)];
-        if (mid) setCenter(mid[0], mid[1], false);
+        if (isPrimary && cur && cur.length) {
+          const mid = cur[Math.floor(cur.length / 2)];
+          if (mid) setCenter(mid[0], mid[1], false);
+        }
+        snapClosureSegmentInPlace(isPrimary, extraIdx);
       });
     });
   };
@@ -157,13 +697,15 @@ function redrawUserLines() {
   drawSegmentWithHandles(
     () => state.closurePts,
     (v) => { state.closurePts = v; },
-    true
+    true,
+    -1
   );
   (state.extraClosureSegments || []).forEach((_, segIdx) => {
     drawSegmentWithHandles(
       () => state.extraClosureSegments[segIdx],
       (v) => { state.extraClosureSegments[segIdx] = v; },
-      false
+      false,
+      segIdx
     );
   });
 
@@ -175,18 +717,51 @@ function redrawUserLines() {
 }
 
 function setDrawMode(mode) {
-  state.drawMode = state.drawMode === mode ? null : mode;
+  const nextMode = state.drawMode === mode ? null : mode;
+  let snapTarget = null;
+  // Clean up any unfinished extra segment (or snap finished segment to road) when leaving closure draw mode
+  if (state.drawMode === 'closure' && nextMode !== 'closure') {
+    if (state.drawingExtraIdx >= 0) {
+      const seg = state.extraClosureSegments[state.drawingExtraIdx];
+      if (!seg || seg.length < 2) {
+        state.extraClosureSegments.splice(state.drawingExtraIdx, 1);
+      } else {
+        snapTarget = { isPrimary: false, extraIdx: state.drawingExtraIdx };
+      }
+      state.drawingExtraIdx = -1;
+      redrawUserLines();
+    } else if (state.closurePts.length >= 2) {
+      snapTarget = { isPrimary: true, extraIdx: -1 };
+    }
+  }
+  state.drawMode = nextMode;
+  if (state.drawMode === 'closure') {
+    if (state.closurePts.length >= 2) {
+      state.drawingExtraIdx = state.extraClosureSegments.length;
+      state.extraClosureSegments.push([]);
+    } else {
+      state.drawingExtraIdx = -1;
+    }
+  }
   $('btn-draw-closure').classList.toggle('active', state.drawMode === 'closure');
   $('btn-draw-detour').classList.toggle('active', state.drawMode === 'detour');
   map.getContainer().style.cursor = state.drawMode ? 'crosshair' : '';
+  if (snapTarget) {
+    snapClosureSegmentInPlace(snapTarget.isPrimary, snapTarget.extraIdx);
+  }
 }
 
 map.on('click', (e) => {
   if (!state.drawMode) return;
   const pt = [Number(e.latlng.lat.toFixed(6)), Number(e.latlng.lng.toFixed(6))];
   if (state.drawMode === 'closure') {
-    state.closurePts.push(pt);
-    if (state.closurePts.length === 1) setCenter(pt[0], pt[1], false);
+    if (state.drawingExtraIdx >= 0 && state.extraClosureSegments[state.drawingExtraIdx]) {
+      state.extraClosureSegments[state.drawingExtraIdx].push(pt);
+    } else {
+      state.closurePts.push(pt);
+      if (state.closurePts.length === 1) setCenter(pt[0], pt[1], false);
+    }
+    markClosureManuallyConfirmed();
   } else if (state.drawMode === 'detour') {
     state.detourPts.push(pt);
   }
@@ -200,14 +775,34 @@ map.on('dblclick', (e) => {
   }
 });
 
+$('btn-save-correction')?.addEventListener('click', saveCurrentCorrection);
+$('correction-note-input')?.addEventListener('input', () => {
+  if (state.aiCorrectionSavedId) {
+    state.aiCorrectionSavedDirty = true;
+    updateCorrectionSaveUI();
+  }
+});
+$('correction-note-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    saveCurrentCorrection();
+  }
+});
+
 $('btn-draw-closure').addEventListener('click', () => setDrawMode('closure'));
 $('btn-draw-detour').addEventListener('click', () => setDrawMode('detour'));
 $('btn-clear-draw').addEventListener('click', () => {
   state.closurePts = [];
   state.extraClosureSegments = [];
   state.detourPts = [];
+  state.drawingExtraIdx = -1;
+  state.closureSource = 'manual';
+  state.closureConfirmed = true;
+  state.groundWarning = '';
   setDrawMode(null);
   redrawUserLines();
+  updateClosureConfirmUI();
+  updateCorrectionSaveUI();
 });
 
 // Parse manual coordinate input (if present)
@@ -645,7 +1240,7 @@ function orderPointsEndToEnd(pts) {
   });
 }
 
-async function snapClosureLineToRoad(o45Points, maxDirectDist = 3000) {
+async function snapClosureLineToRoad(o45Points, maxDirectDist = 3000, preferredRoadName = '') {
   const fallback = o45Points.map((p) => [Number(p.lat.toFixed(6)), Number(p.lon.toFixed(6))]);
   if (o45Points.length < 2) return fallback;
   const pStart = o45Points[0];
@@ -659,7 +1254,7 @@ async function snapClosureLineToRoad(o45Points, maxDirectDist = 3000) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 5000);
       const res = await fetch(
-        `https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson`,
+        `https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=true`,
         { signal: controller.signal }
       );
       clearTimeout(timer);
@@ -667,9 +1262,13 @@ async function snapClosureLineToRoad(o45Points, maxDirectDist = 3000) {
       const data = await res.json();
       const route = data.routes?.[0];
       if (!route?.geometry?.coordinates?.length) return null;
+      const trimmedPts = preferredRoadName
+        ? trimOsrmRouteToPreferredRoad(route, preferredRoadName)
+        : route.geometry.coordinates.map(([ln, lt]) => [Number(lt.toFixed(6)), Number(ln.toFixed(6))]);
+      if (!trimmedPts || trimmedPts.length < 2) return null;
       return {
-        dist: route.distance,
-        pts: route.geometry.coordinates.map(([ln, lt]) => [Number(lt.toFixed(6)), Number(ln.toFixed(6))]),
+        dist: polyLengthM(trimmedPts, trimmedPts[0][0]),
+        pts: trimmedPts,
       };
     } catch {
       return null;
@@ -700,39 +1299,6 @@ async function snapClosureLineToRoad(o45Points, maxDirectDist = 3000) {
     }
   }
   return fallback;
-}
-
-function polyLengthM(poly, refLat) {
-  let sum = 0;
-  for (let i = 1; i < poly.length; i++) {
-    const [ax, ay] = toMetersXY(poly[i - 1][0], poly[i - 1][1], refLat);
-    const [bx, by] = toMetersXY(poly[i][0], poly[i][1], refLat);
-    sum += Math.hypot(bx - ax, by - ay);
-  }
-  return sum;
-}
-
-function trimPolyEnd(poly, trimMeters, fromEnd, refLat) {
-  if (poly.length < 2 || trimMeters <= 0) return poly;
-  const pts = fromEnd ? [...poly].reverse() : [...poly];
-  let rem = trimMeters;
-  while (pts.length >= 2 && rem > 0) {
-    const [ax, ay] = toMetersXY(pts[0][0], pts[0][1], refLat);
-    const [bx, by] = toMetersXY(pts[1][0], pts[1][1], refLat);
-    const segLen = Math.hypot(bx - ax, by - ay);
-    if (segLen <= rem) {
-      rem -= segLen;
-      pts.shift();
-    } else {
-      const f = rem / segLen;
-      pts[0] = [
-        Number((pts[0][0] + (pts[1][0] - pts[0][0]) * f).toFixed(6)),
-        Number((pts[0][1] + (pts[1][1] - pts[0][1]) * f).toFixed(6)),
-      ];
-      rem = 0;
-    }
-  }
-  return fromEnd ? pts.reverse() : pts;
 }
 
 async function buildInsetClosureFromSingleIntersection(hit, closedStreet, cityPart) {
@@ -1521,11 +2087,15 @@ function detectRedSignCluster(srcCanvas) {
     }
     if (!active.length) return null;
 
-    // Filter out isolated corner logos (> 10 grid cells from any other red sign cell) when we have a real cluster
+    // Exclude right-hand CAD legend column (x >= 0.78) when real red signs exist on the map area
     let kept = active;
-    if (active.length >= 3) {
-      const clustered = active.filter((a) =>
-        active.some((b) => b !== a && Math.hypot(a.gx - b.gx, a.gy - b.gy) <= 10)
+    const onMap = active.filter((p) => p.gx < G * 0.78);
+    if (onMap.length >= 2) kept = onMap;
+
+    // Filter out isolated corner logos (> 10 grid cells from any other red sign cell) when we have a real cluster
+    if (kept.length >= 3) {
+      const clustered = kept.filter((a) =>
+        kept.some((b) => b !== a && Math.hypot(a.gx - b.gx, a.gy - b.gy) <= 10)
       );
       if (clustered.length >= 2) kept = clustered;
     }
@@ -1545,14 +2115,14 @@ function detectRedSignCluster(srcCanvas) {
 
     const rawW = x1 - x0;
     const rawH = y1 - y0;
-    const padX = Math.max(0.09, rawW * 0.3);
-    const padY = Math.max(0.09, rawH * 0.3);
+    const padX = Math.max(0.07, rawW * 0.28);
+    const padY = Math.max(0.07, rawH * 0.28);
     x0 = Math.max(0, x0 - padX);
     x1 = Math.min(1, x1 + padX);
     y0 = Math.max(0, y0 - padY);
     y1 = Math.min(1, y1 + padY);
 
-    const minBox = 0.24;
+    const minBox = 0.18;
     if (x1 - x0 < minBox) {
       const mid = (x0 + x1) / 2;
       x0 = Math.max(0, mid - minBox / 2);
@@ -1567,7 +2137,7 @@ function detectRedSignCluster(srcCanvas) {
     const nw = x1 - x0;
     const nh = y1 - y0;
     const area = nw * nh;
-    if (area < 0.04 || area > 0.72) return null;
+    if (area < 0.025 || area > 0.72) return null;
     return { nx: x0, ny: y0, nw, nh };
   } catch {
     return null;
@@ -1581,7 +2151,7 @@ async function generateAutoCropForPdf(pdfPage, fullCanvas) {
     const baseVp = pdfPage.getViewport({ scale: 1 });
     const cropBaseW = sel.nw * baseVp.width;
     const cropBaseH = sel.nh * baseVp.height;
-    const scale = Math.max(2.5, Math.min(6, 1800 / Math.max(cropBaseW, cropBaseH, 1)));
+    const scale = Math.max(2.5, Math.min(8, 2000 / Math.max(cropBaseW, cropBaseH, 1)));
     const fullVp = pdfPage.getViewport({ scale });
     const outW = Math.max(1, Math.round(sel.nw * fullVp.width));
     const outH = Math.max(1, Math.round(sel.nh * fullVp.height));
@@ -1633,115 +2203,596 @@ async function generateAutoCropForImage(dataUrl) {
   }
 }
 
-// Handle PDF or image upload
-async function handleFile(file) {
-  if (!file) return;
-  $('plan-filename').textContent = file.name;
-  $('dropzone-empty').classList.add('hidden');
-  $('dropzone-preview').classList.remove('hidden');
+function createObjectUrlForFile(file) {
+  if (!file) return null;
+  const safeMime = getSafeRawPreviewMime(file.type, file.name);
+  if (!safeMime) return null;
+  try {
+    const blob = new Blob([file], { type: safeMime });
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}
+
+function revokeAllPlanObjectUrls() {
+  const seen = new Set();
+  for (const p of state.plans || []) {
+    if (p?.objectUrl && !seen.has(p.objectUrl)) {
+      seen.add(p.objectUrl);
+      try {
+        URL.revokeObjectURL(p.objectUrl);
+      } catch {}
+    }
+  }
+  if (state.fileObjectUrl && !seen.has(state.fileObjectUrl)) {
+    try {
+      URL.revokeObjectURL(state.fileObjectUrl);
+    } catch {}
+  }
+  state.fileObjectUrl = null;
+}
+
+function getPlanImagesForAi() {
+  if (state.plans.length) {
+    return state.plans
+      .filter((p) => p && p.imageBase64)
+      .slice(0, MAX_PLANS)
+      .map((p) => ({ mimeType: p.imageMime || 'image/jpeg', data: p.imageBase64 }));
+  }
+  if (state.imageBase64) {
+    return [{ mimeType: state.imageMime || 'image/jpeg', data: state.imageBase64 }];
+  }
+  return [];
+}
+
+function getCombinedExtractedTextForAi() {
+  if (!state.plans.length) return state.extractedText || '';
+  if (state.plans.length === 1) {
+    const p = state.plans[0];
+    return [p.fileName ? `Filnavn: ${p.fileName}` : '', p.extractedText || ''].filter(Boolean).join('\n');
+  }
+  return state.plans
+    .map((p, idx) => {
+      const header = `--- Kort ${idx + 1}: ${p.fileName || `Kort ${idx + 1}`} ---`;
+      return p.extractedText ? `${header}\n${p.extractedText}` : header;
+    })
+    .join('\n\n');
+}
+
+function syncActivePlanToState() {
+  if (!state.plans.length) {
+    state.activePlanIdx = 0;
+    state.fileName = '';
+    state.previewDataUrl = null;
+    state.imageBase64 = null;
+    state.imageMime = null;
+    state.fileObjectUrl = null;
+    state.pdfPage = null;
+    state.autoCropBase64 = null;
+    state.autoCropMime = null;
+    state.extractedText = '';
+    state.pdfCoords = null;
+    $('dropzone-preview')?.classList.add('hidden');
+    $('plan-thumbs-strip')?.classList.add('hidden');
+    $('dropzone-empty')?.classList.remove('hidden');
+    $('ai-action-row')?.classList.add('hidden');
+    if (state.isSplitCompare) setSplitCompare(false);
+    return;
+  }
+
+  state.activePlanIdx = Math.max(0, Math.min(state.activePlanIdx, state.plans.length - 1));
+  const active = state.plans[state.activePlanIdx];
+  state.fileName =
+    state.plans.length > 1
+      ? `${active.fileName} (+${state.plans.length - 1} kort)`
+      : active.fileName || '';
+  state.previewDataUrl = active.previewDataUrl;
+  state.imageBase64 = active.imageBase64;
+  state.imageMime = active.imageMime;
+  state.fileObjectUrl = active.objectUrl;
+  state.pdfPage = active.pdfPage;
+  state.autoCropBase64 = active.autoCropBase64;
+  state.autoCropMime = active.autoCropMime;
+  state.extractedText = getCombinedExtractedTextForAi();
+  state.pdfCoords = state.plans.find((p) => p.pdfCoords)?.pdfCoords || null;
+
+  const previewImg = $('plan-preview-img');
+  if (previewImg && active.previewDataUrl) previewImg.src = active.previewDataUrl;
+  const fnEl = $('plan-filename');
+  if (fnEl) {
+    fnEl.textContent =
+      state.plans.length > 1
+        ? `Kort ${state.activePlanIdx + 1}/${state.plans.length}: ${active.fileName}`
+        : active.fileName;
+    fnEl.title = state.plans.map((p) => p.fileName).join(' · ');
+  }
+  const clearBtn = $('btn-clear-file');
+  if (clearBtn) clearBtn.textContent = state.plans.length > 1 ? 'Ryd alle' : 'Fjern';
+  const addBtn = $('btn-add-plan');
+  if (addBtn) {
+    addBtn.disabled = state.plans.length >= MAX_PLANS;
+    addBtn.title =
+      state.plans.length >= MAX_PLANS
+        ? `Maks. ${MAX_PLANS} kort pr. sag`
+        : 'Tilføj flere omkørselskort eller PDF\'er til samme sag';
+  }
+
+  $('dropzone-empty')?.classList.add('hidden');
+  $('dropzone-preview')?.classList.remove('hidden');
+  renderPlanThumbsStrip();
+  updateSplitCompareActivePlan();
+}
+
+function renderPlanThumbsStrip() {
+  const strip = $('plan-thumbs-strip');
+  if (!strip) return;
+  if (state.plans.length <= 1) {
+    strip.classList.add('hidden');
+    strip.innerHTML = '';
+    return;
+  }
+  strip.classList.remove('hidden');
+  strip.innerHTML = state.plans
+    .map((p, idx) => {
+      const isAct = idx === state.activePlanIdx;
+      const label = `${idx + 1}. ${p.fileName || `Kort ${idx + 1}`}`;
+      return `
+        <div class="plan-thumb-chip${isAct ? ' is-active' : ''}" data-plan-idx="${idx}" title="${escapeHtml(label)}">
+          <img src="${escapeHtml(p.previewDataUrl)}" alt="" />
+          <span class="plan-thumb-label">${escapeHtml(label)}</span>
+          <button type="button" class="plan-thumb-del" data-del-plan="${idx}" title="Fjern dette kort" aria-label="Fjern kort ${idx + 1}">✕</button>
+        </div>
+      `;
+    })
+    .join('');
+
+  strip.querySelectorAll('.plan-thumb-chip').forEach((chip) => {
+    chip.addEventListener('click', (e) => {
+      if (e.target.closest('.plan-thumb-del')) return;
+      e.stopPropagation();
+      const idx = Number(chip.getAttribute('data-plan-idx'));
+      if (Number.isFinite(idx)) selectActivePlan(idx);
+    });
+  });
+  strip.querySelectorAll('[data-del-plan]').forEach((delBtn) => {
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const idx = Number(delBtn.getAttribute('data-del-plan'));
+      if (Number.isFinite(idx)) removePlanAt(idx);
+    });
+  });
+}
+
+function updateSplitCompareActivePlan() {
+  const pager = $('split-plan-pager');
+  const idxEl = $('split-plan-index');
+  if (pager && idxEl) {
+    const multi = state.plans.length > 1;
+    pager.classList.toggle('hidden', !multi);
+    if (multi) idxEl.textContent = `${state.activePlanIdx + 1} / ${state.plans.length}`;
+  }
+  if (!state.isSplitCompare || !state.plans.length) return;
+  const active = state.plans[state.activePlanIdx];
+  const img = $('plan-compare-img');
+  const fnEl = $('split-filename');
+  if (img && active?.previewDataUrl) img.src = active.previewDataUrl;
+  if (fnEl && active) {
+    fnEl.textContent =
+      state.plans.length > 1
+        ? `Kort ${state.activePlanIdx + 1}/${state.plans.length}: ${active.fileName}`
+        : active.fileName || 'Uploadet skilteplan';
+  }
+  resetPlanCompareView();
+}
+
+function selectActivePlan(idx) {
+  if (!state.plans.length) return;
+  state.activePlanIdx = ((idx % state.plans.length) + state.plans.length) % state.plans.length;
+  syncActivePlanToState();
+}
+
+function removePlanAt(idx) {
+  if (idx < 0 || idx >= state.plans.length) return;
+  if (state.plans.length === 1) {
+    clearAllPlans();
+    return;
+  }
+  const [removed] = state.plans.splice(idx, 1);
+  if (removed?.objectUrl && !state.plans.some((p) => p.objectUrl === removed.objectUrl)) {
+    try {
+      URL.revokeObjectURL(removed.objectUrl);
+    } catch {}
+  }
+  if (state.activePlanIdx >= state.plans.length) {
+    state.activePlanIdx = state.plans.length - 1;
+  }
+  syncActivePlanToState();
+  setStatus(`Kort fjernet (${state.plans.length} tilbage i sagen).`);
+}
+
+function clearAllPlans() {
+  setSplitCompare(false);
+  revokeAllPlanObjectUrls();
+  state.plans = [];
+  state.activePlanIdx = 0;
+  $('file-input').value = '';
   $('ai-box').classList.add('hidden');
   $('crop-preview-box').classList.add('hidden');
-  state.extractedText = '';
-  state.fileName = file.name || '';
-  state.pdfCoords = null;
-  state.pdfPage = null;
-  state.previewDataUrl = null;
   state.cropBase64 = null;
   state.cropMime = null;
-  state.autoCropBase64 = null;
-  state.autoCropMime = null;
   state.aiInfo = null;
   state.closurePts = [];
   state.extraClosureSegments = [];
   state.detourPts = [];
+  state.closureSource = 'manual';
+  state.closureConfirmed = true;
+  state.groundWarning = '';
+  resetAiBaseline();
+  syncActivePlanToState();
   redrawUserLines();
+  updateClosureConfirmUI();
+}
 
-  if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
-    setStatus('Indlæser PDF-skilteplan...');
+function openUploadedInNewTab(e) {
+  if (e) e.stopPropagation();
+  const active = state.plans[state.activePlanIdx];
+  const rawBlobUrl = active?.objectUrl || state.fileObjectUrl || null;
+  if (rawBlobUrl) {
+    window.open(rawBlobUrl, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  const fallbackDataUrl = active?.previewDataUrl || state.previewDataUrl || '';
+  if (isSafePreviewDataUrl(fallbackDataUrl)) {
+    window.open(fallbackDataUrl, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  setStatus('Kun PDF, PNG, JPEG og WebP kan åbnes råt i en ny fane.', true);
+}
+
+// Split 50/50 side-by-side plan viewer with smooth zoom & pan + crisp live PDF vector re-rendering
+const MAX_PLAN_ZOOM = 12;
+let planZoom = 1;
+let planPanX = 0;
+let planPanY = 0;
+let planDragStart = null;
+let planHiresTimer = null;
+let planHiresSeq = 0;
+let planHiresRenderTask = null;
+
+function clearPlanHiresOverlay() {
+  if (planHiresTimer) {
+    clearTimeout(planHiresTimer);
+    planHiresTimer = null;
+  }
+  planHiresSeq++;
+  if (planHiresRenderTask) {
     try {
-      const pdfjs = await import(PDFJS_CDN);
-      pdfjs.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
-      const buf = await file.arrayBuffer();
-      const pdf = await pdfjs.getDocument({ data: buf }).promise;
-      const page = await pdf.getPage(1);
-      const baseVp = page.getViewport({ scale: 1 });
-      const scale = Math.min(3.5, 2800 / Math.max(baseVp.width, baseVp.height, 1));
-      const viewport = page.getViewport({ scale });
-      const canvas = document.createElement('canvas');
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport }).promise;
-      const previewUrl = canvas.toDataURL('image/jpeg', 0.9);
-      $('plan-preview-img').src = previewUrl;
-      state.previewDataUrl = previewUrl;
-      state.pdfPage = page;
+      planHiresRenderTask.cancel();
+    } catch {}
+    planHiresRenderTask = null;
+  }
+  const canvas = $('plan-compare-hires');
+  if (canvas) canvas.classList.add('hidden');
+}
 
-      // Always send sharp, margin-trimmed rendered image instead of raw application/pdf
-      // (Gemini internally rasterizes raw PDF pages at low resolution, blurring small O45 signs)
-      const trimmedCanvas = trimCanvasWhiteMargins(canvas);
-      const aiUrl = trimmedCanvas === canvas ? previewUrl : trimmedCanvas.toDataURL('image/jpeg', 0.92);
-      state.imageBase64 = aiUrl.split(',')[1];
-      state.imageMime = 'image/jpeg';
+function schedulePlanHiresRender(delayMs = 140) {
+  if (!state.isSplitCompare) return;
+  const active = state.plans[state.activePlanIdx];
+  if (!active?.pdfPage) return;
+  if (planHiresTimer) clearTimeout(planHiresTimer);
+  planHiresTimer = setTimeout(() => {
+    planHiresTimer = null;
+    renderPlanHiresVector();
+  }, delayMs);
+}
 
-      // Automatically build a crisp high-res close-up around red sign clusters (O45/C21)
-      const autoCrop = await generateAutoCropForPdf(page, canvas);
-      if (autoCrop) {
-        state.autoCropBase64 = autoCrop.base64;
-        state.autoCropMime = autoCrop.mime;
-      }
+async function renderPlanHiresVector() {
+  if (!state.isSplitCompare || planDragStart) return;
+  const active = state.plans[state.activePlanIdx];
+  const pdfPage = active?.pdfPage;
+  const stage = $('plan-compare-stage');
+  const img = $('plan-compare-img');
+  const canvas = $('plan-compare-hires');
+  if (!pdfPage || !stage || !img || !canvas) return;
 
-      const textContent = await page.getTextContent();
-      state.extractedText = textContent.items.map((i) => i.str).join(' ');
-      const coords = extractCoordsFromText(state.extractedText);
-      if (coords) {
-        state.pdfCoords = coords;
-        setCenter(coords.lat, coords.lon, true);
-        setStatus(`Koordinater fundet i PDF: ${coords.lat.toFixed(6)}, ${coords.lon.toFixed(6)}`);
-      } else {
-        setStatus('PDF indlæst. Angiv adresse/koordinater eller brug Gemini AI i Indstillinger.');
-      }
-    } catch (err) {
-      setStatus(`Kunne ikke læse PDF: ${err.message}`, true);
-      return;
-    }
+  const stageRect = stage.getBoundingClientRect();
+  const imgRect = img.getBoundingClientRect();
+  if (stageRect.width < 20 || stageRect.height < 20 || imgRect.width < 20 || imgRect.height < 20) return;
+
+  const seq = ++planHiresSeq;
+  if (planHiresRenderTask) {
+    try {
+      planHiresRenderTask.cancel();
+    } catch {}
+    planHiresRenderTask = null;
+  }
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  const wPx = Math.max(1, Math.round(stageRect.width * dpr));
+  const hPx = Math.max(1, Math.round(stageRect.height * dpr));
+
+  const leftInStage = imgRect.left - stageRect.left;
+  const topInStage = imgRect.top - stageRect.top;
+  const baseVp = pdfPage.getViewport({ scale: 1 });
+  const pdfScale = (imgRect.width / Math.max(baseVp.width, 1)) * dpr;
+  if (!Number.isFinite(pdfScale) || pdfScale <= 0) return;
+
+  const fullVp = pdfPage.getViewport({ scale: pdfScale });
+  const offCanvas = document.createElement('canvas');
+  offCanvas.width = wPx;
+  offCanvas.height = hPx;
+  const ctx = offCanvas.getContext('2d');
+  if (!ctx) return;
+
+  // Clip strictly to the PDF page rectangle inside the viewport so surrounding stage background stays transparent
+  const pageX = leftInStage * dpr;
+  const pageY = topInStage * dpr;
+  const pageW = imgRect.width * dpr;
+  const pageH = imgRect.height * dpr;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(pageX, pageY, pageW, pageH);
+  ctx.clip();
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(pageX, pageY, pageW, pageH);
+
+  const task = pdfPage.render({
+    canvasContext: ctx,
+    viewport: fullVp,
+    transform: [1, 0, 0, 1, pageX, pageY],
+  });
+  planHiresRenderTask = task;
+  try {
+    await task.promise;
+  } catch (err) {
+    if (err?.name === 'RenderingCancelledException') return;
+    return;
+  } finally {
+    if (planHiresRenderTask === task) planHiresRenderTask = null;
+    ctx.restore();
+  }
+
+  if (seq !== planHiresSeq || !state.isSplitCompare || planDragStart) return;
+  canvas.width = wPx;
+  canvas.height = hPx;
+  const dstCtx = canvas.getContext('2d');
+  if (!dstCtx) return;
+  dstCtx.clearRect(0, 0, wPx, hPx);
+  dstCtx.drawImage(offCanvas, 0, 0);
+  canvas.classList.remove('hidden');
+}
+
+function applyPlanCompareTransform() {
+  const img = $('plan-compare-img');
+  const readout = $('plan-zoom-readout');
+  if (img) {
+    img.style.transform = `translate(${planPanX.toFixed(1)}px, ${planPanY.toFixed(1)}px) scale(${planZoom.toFixed(3)})`;
+  }
+  if (readout) {
+    readout.textContent = `${Math.round(planZoom * 100)}%`;
+  }
+  clearPlanHiresOverlay();
+  if (!planDragStart) {
+    schedulePlanHiresRender();
+  }
+}
+
+function resetPlanCompareView() {
+  planZoom = 1;
+  planPanX = 0;
+  planPanY = 0;
+  applyPlanCompareTransform();
+}
+
+function setSplitCompare(active) {
+  const layout = $('main-layout');
+  const bar = $('split-compare-bar');
+  const pane = $('plan-compare-pane');
+  const btn = $('btn-split-compare');
+  if (!layout || !bar || !pane) return;
+
+  const shouldOpen = Boolean(active && state.previewDataUrl);
+  state.isSplitCompare = shouldOpen;
+  layout.classList.toggle('is-split', shouldOpen);
+  bar.classList.toggle('hidden', !shouldOpen);
+  pane.classList.toggle('hidden', !shouldOpen);
+  if (btn) {
+    btn.textContent = shouldOpen ? '✕ Luk ½ / ½' : '⇔ Side-om-side';
+  }
+
+  if (shouldOpen) {
+    updateSplitCompareActivePlan();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setTimeout(() => schedulePlanHiresRender(40), 220);
   } else {
-    const reader = new FileReader();
-    await new Promise((resolve) => {
-      reader.onload = () => {
-        const dataUrl = reader.result;
-        $('plan-preview-img').src = dataUrl;
-        state.previewDataUrl = dataUrl;
-        state.pdfPage = null;
-        state.imageBase64 = dataUrl.split(',')[1];
-        state.imageMime = file.type || 'image/png';
-        resolve();
-      };
-      reader.readAsDataURL(file);
-    });
-    const autoCrop = await generateAutoCropForImage(state.previewDataUrl);
-    if (autoCrop) {
-      state.autoCropBase64 = autoCrop.base64;
-      state.autoCropMime = autoCrop.mime;
+    clearPlanHiresOverlay();
+  }
+
+  requestAnimationFrame(() => map.invalidateSize());
+  setTimeout(() => map.invalidateSize(), 180);
+}
+
+// Handle one or more PDF/image uploads (adds to same case if plans are already loaded)
+async function addPlanFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+
+  const remainingStart = MAX_PLANS - state.plans.length;
+  if (remainingStart <= 0) {
+    setStatus(`Der er allerede ${MAX_PLANS} kort i sagen (maksimum). Fjern et kort eller klik "Ryd alle" for en ny sag.`, true);
+    return;
+  }
+
+  const isFreshCase = state.plans.length === 0;
+  if (isFreshCase) {
+    setSplitCompare(false);
+    $('ai-box').classList.add('hidden');
+    $('crop-preview-box').classList.add('hidden');
+    state.cropBase64 = null;
+    state.cropMime = null;
+    state.aiInfo = null;
+    state.closurePts = [];
+    state.extraClosureSegments = [];
+    state.detourPts = [];
+    state.closureSource = 'manual';
+    state.closureConfirmed = true;
+    state.groundWarning = '';
+    resetAiBaseline();
+    redrawUserLines();
+    updateClosureConfirmUI();
+  }
+
+  const firstNewIdx = state.plans.length;
+  let addedCount = 0;
+  let truncated = false;
+
+  for (const file of files) {
+    if (state.plans.length >= MAX_PLANS) {
+      truncated = true;
+      break;
+    }
+    const objUrl = createObjectUrlForFile(file);
+    const isPdf = file.type === 'application/pdf' || (file.name || '').toLowerCase().endsWith('.pdf');
+    if (isPdf) {
+      setStatus(`Indlæser PDF (${file.name})...`);
+      try {
+        const pdfjs = await import(PDFJS_CDN);
+        pdfjs.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+        const buf = await file.arrayBuffer();
+        const pdf = await pdfjs.getDocument({ data: buf }).promise;
+        const pagesToLoad = Math.min(pdf.numPages, MAX_PLANS - state.plans.length);
+        if (pdf.numPages > pagesToLoad) truncated = true;
+
+        for (let pageNum = 1; pageNum <= pagesToLoad; pageNum++) {
+          const page = await pdf.getPage(pageNum);
+          const baseVp = page.getViewport({ scale: 1 });
+          const scale = Math.min(3.5, 2800 / Math.max(baseVp.width, baseVp.height, 1));
+          const viewport = page.getViewport({ scale });
+          const canvas = document.createElement('canvas');
+          canvas.width = viewport.width;
+          canvas.height = viewport.height;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport }).promise;
+          const previewUrl = canvas.toDataURL('image/jpeg', 0.9);
+          const trimmedCanvas = trimCanvasWhiteMargins(canvas);
+          const aiUrl = trimmedCanvas === canvas ? previewUrl : trimmedCanvas.toDataURL('image/jpeg', 0.92);
+
+          let autoCrop = null;
+          if (state.plans.length === 0 && pagesToLoad === 1) {
+            autoCrop = await generateAutoCropForPdf(page, canvas);
+          }
+
+          const textContent = await page.getTextContent();
+          const pageText = textContent.items.map((i) => i.str).join(' ');
+          const coords = extractCoordsFromText(pageText);
+          const labelName =
+            pdf.numPages > 1 ? `${file.name} (side ${pageNum}/${pdf.numPages})` : file.name;
+
+          state.plans.push({
+            id: `plan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            fileName: labelName,
+            previewDataUrl: previewUrl,
+            imageBase64: aiUrl.split(',')[1],
+            imageMime: 'image/jpeg',
+            objectUrl: objUrl,
+            pdfPage: page,
+            autoCropBase64: autoCrop?.base64 || null,
+            autoCropMime: autoCrop?.mime || null,
+            extractedText: pageText,
+            pdfCoords: coords || null,
+          });
+          addedCount++;
+          if (coords && isFreshCase && addedCount === 1) {
+            setCenter(coords.lat, coords.lon, true);
+          }
+        }
+      } catch (err) {
+        if (objUrl) {
+          try {
+            URL.revokeObjectURL(objUrl);
+          } catch {}
+        }
+        setStatus(`Kunne ikke læse PDF (${file.name}): ${err.message}`, true);
+      }
+    } else {
+      const dataUrl = await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+      });
+      if (!dataUrl) {
+        if (objUrl) {
+          try {
+            URL.revokeObjectURL(objUrl);
+          } catch {}
+        }
+        continue;
+      }
+      let autoCrop = null;
+      if (state.plans.length === 0 && files.length === 1) {
+        autoCrop = await generateAutoCropForImage(dataUrl);
+      }
+      state.plans.push({
+        id: `plan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        fileName: file.name || `Billede ${state.plans.length + 1}`,
+        previewDataUrl: dataUrl,
+        imageBase64: dataUrl.split(',')[1],
+        imageMime: file.type || 'image/png',
+        objectUrl: objUrl,
+        pdfPage: null,
+        autoCropBase64: autoCrop?.base64 || null,
+        autoCropMime: autoCrop?.mime || null,
+        extractedText: '',
+        pdfCoords: null,
+      });
+      addedCount++;
     }
   }
 
-  // Show AI analysis button if a key is available (user can fill in extra info first)
+  if (!addedCount) return;
+
+  state.activePlanIdx = firstNewIdx;
+  syncActivePlanToState();
+
   const localKey = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
-  if (localKey || state.hasServerGeminiKey) {
+  const fallbackKey = localStorage.getItem(GEMINI_FALLBACK_KEY_STORAGE) || '';
+  const hasAiKey = Boolean(localKey || fallbackKey || state.hasServerGeminiKey);
+  if (hasAiKey) {
     $('ai-action-row').classList.remove('hidden');
-    setStatus('Skilteplan indlæst. Tilføj evt. yderligere info og klik "Analysér skilteplan med Gemini".');
   } else {
     $('ai-action-row').classList.add('hidden');
   }
+
+  const truncNote = truncated ? ` (maks. ${MAX_PLANS} kort pr. sag — overskydende udeladt)` : '';
+  if (state.plans.length > 1) {
+    setStatus(
+      `${state.plans.length} kort i sagen${truncNote}. Klik "Analysér skilteplan med Gemini" for at analysere alle kort samlet.`
+    );
+  } else if (state.pdfCoords) {
+    setStatus(
+      `Koordinater fundet i PDF: ${state.pdfCoords.lat.toFixed(6)}, ${state.pdfCoords.lon.toFixed(6)}.${hasAiKey ? ' Klik "Analysér skilteplan med Gemini" eller tjek ruter.' : ''}`
+    );
+  } else if (hasAiKey) {
+    setStatus('Skilteplan indlæst. Tilføj evt. flere kort eller ekstra info og klik "Analysér skilteplan med Gemini".');
+  } else {
+    setStatus('Skilteplan indlæst. Tilføj API-nøgle i Indstillinger eller brug Gemini/Copilot-boksen.');
+  }
+}
+
+async function handleFile(file) {
+  if (!file) return;
+  await addPlanFiles([file]);
 }
 
 $('btn-run-ai').addEventListener('click', async () => {
   if (!state.imageBase64) return;
   const localKey = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
-  if (!localKey && !state.hasServerGeminiKey) {
+  const fallbackKey = localStorage.getItem(GEMINI_FALLBACK_KEY_STORAGE) || '';
+  if (!localKey && !fallbackKey && !state.hasServerGeminiKey) {
     $('settings-dialog').showModal();
     return;
   }
@@ -1751,7 +2802,7 @@ $('btn-run-ai').addEventListener('click', async () => {
   btn.classList.add('is-loading');
   btn.textContent = 'Analyserer med Gemini...';
   try {
-    await runAiAnalysis(localKey);
+    await runAiAnalysis(localKey, fallbackKey);
   } finally {
     btn.disabled = false;
     btn.classList.remove('is-loading');
@@ -1759,22 +2810,30 @@ $('btn-run-ai').addEventListener('click', async () => {
   }
 });
 
-async function runAiAnalysis(localKey) {
+async function runAiAnalysis(localKey, fallbackKey = '') {
   const aiBox = $('ai-box');
-  aiBox.textContent = '🤖 Analyserer skilteplan med Gemini...';
+  const planImages = getPlanImagesForAi();
+  const planCount = planImages.length;
+  aiBox.textContent =
+    planCount > 1
+      ? `🤖 Analyserer ${planCount} skilteplaner samlet med Gemini...`
+      : '🤖 Analyserer skilteplan med Gemini...';
   aiBox.classList.remove('hidden');
   aiBox.classList.add('is-loading');
   const extraInfo = $('extra-info-input')?.value.trim() || '';
   const combinedText = [
-    state.fileName ? `Filnavn: ${state.fileName}` : '',
-    state.extractedText,
+    getCombinedExtractedTextForAi(),
     extraInfo ? `Ekstra info: ${extraInfo}` : '',
   ]
     .filter(Boolean)
     .join('\n');
   try {
-    const effCropBase64 = state.cropBase64 || state.autoCropBase64;
-    const effCropMime = state.cropBase64 ? state.cropMime : state.autoCropMime;
+    // For single plan, include auto-crop; for multiple plans, only include manual user crop to keep payload crisp
+    const effCropBase64 = state.cropBase64 || (planCount === 1 ? state.autoCropBase64 : null);
+    const effCropMime = state.cropBase64 ? state.cropMime : planCount === 1 ? state.autoCropMime : null;
+    const aiMode = getAiMode();
+    const pass1Tier = aiMode === 'pro' ? 'pro' : 'flash';
+    const pass2Tier = aiMode === 'flash' ? 'flash' : 'pro';
     let info;
     if (state.hasServerApi) {
       const resp = await fetch('/api/analyze-plan', {
@@ -1782,13 +2841,16 @@ async function runAiAnalysis(localKey) {
         headers: {
           'content-type': 'application/json',
           ...(localKey ? { 'x-gemini-key': localKey } : {}),
+          ...(fallbackKey ? { 'x-gemini-fallback-key': fallbackKey } : {}),
         },
         body: JSON.stringify({
+          images: planImages,
           imageBase64: state.imageBase64,
           mimeType: state.imageMime,
           cropBase64: effCropBase64,
           cropMime: effCropMime,
           extractedText: combinedText,
+          modelTier: pass1Tier,
         }),
       });
       if (!resp.ok) throw new Error((await resp.json()).error || 'AI-fejl');
@@ -1796,36 +2858,82 @@ async function runAiAnalysis(localKey) {
     } else {
       info = await callGeminiDirect(
         localKey,
-        state.imageBase64,
-        state.imageMime,
+        planImages,
         combinedText,
         (model) => {
-          aiBox.textContent = `🤖 Analyserer skilteplan med ${model}${effCropBase64 ? ' (inkl. nærbillede)' : ''}...`;
+          const scopeLabel = planCount > 1 ? `${planCount} kort` : 'skilteplan';
+          aiBox.textContent = `🤖 Analyserer ${scopeLabel} med ${model}${effCropBase64 ? ' (inkl. nærbillede)' : ''}...`;
         },
         effCropBase64,
-        effCropMime
+        effCropMime,
+        pass1Tier,
+        fallbackKey
       );
     }
 
     state.aiInfo = info;
+    info._usages = info?._usage ? [info._usage] : [];
+    state.groundWarning = '';
+    const warnings = [];
+    if (info?._usedFallbackKey && info?._model) {
+      warnings.push(`Brugte gratis backup-nøgle i trin 1 (${info._model})`);
+    } else if (info?._fellBack && info?._model) {
+      warnings.push(`Pro-model utilgængelig i trin 1 — brugte ${info._model}`);
+    }
     let locatedVia = await locateFromAiInfo(info);
+    let groundOk = false;
+    let groundMeta = null;
 
     // Pass 2: Visual Map Grounding against a real stitched OpenStreetMap tile image with 0-1000 coordinate grid
-    if (locatedVia && (localKey || state.hasServerGeminiKey)) {
+    if (locatedVia && (localKey || fallbackKey || state.hasServerGeminiKey)) {
       try {
         aiBox.textContent = '🗺️ Finjusterer spærring mod OpenStreetMap-kort...';
-        const groundedVia = await refineClosureWithOsmVisualGround(localKey, info, (msg) => {
-          aiBox.textContent = msg;
-        });
-        if (groundedVia) locatedVia = groundedVia;
-      } catch {}
+        const groundRes = await refineClosureWithOsmVisualGround(
+          localKey,
+          info,
+          (msg) => {
+            aiBox.textContent = msg;
+          },
+          pass2Tier,
+          fallbackKey
+        );
+        if (groundRes?.model) info._pass2Model = groundRes.model;
+        if (Array.isArray(groundRes?.usages) && groundRes.usages.length) {
+          info._usages.push(...groundRes.usages);
+        }
+        if (groundRes?.usedFallbackKey && groundRes?.model) {
+          warnings.push(`Brugte gratis backup-nøgle i kortmatch (${groundRes.model})`);
+        } else if (groundRes?.fellBack && groundRes?.model) {
+          warnings.push(`Pro-model utilgængelig i kortmatch — brugte ${groundRes.model}`);
+        }
+        if (groundRes?.ok && groundRes.label) {
+          locatedVia = groundRes.label;
+          groundOk = true;
+          groundMeta = { notes: groundRes.notes || '', o45Markers: groundRes.o45Markers || [] };
+        } else if (groundRes?.reason) {
+          warnings.push(`OSM-kortfinjustering sprunget over (${groundRes.reason}) — viser grovere trin 1-placering`);
+        }
+      } catch (groundErr) {
+        warnings.push(`OSM-kortfinjustering fejlede (${groundErr.message || 'ukendt fejl'}) — viser grovere trin 1-placering`);
+      }
     }
 
-    renderAiBox(info, '🤖 AI-aflæsning', locatedVia);
+    if (info?.confidence === 'low' && !warnings.length) {
+      warnings.push('AI er usikker på aflæsningen — kontrollér den røde strækning ekstra grundigt');
+    }
+    state.groundWarning = warnings.join(' · ');
+
+    state.closureSource = groundOk ? 'ai-osm' : 'ai-coarse';
+    state.closureConfirmed = false;
+    captureAiBaseline(info, groundMeta);
+    updateClosureConfirmUI();
+
+    renderAiBox(info, '🤖 AI-aflæsning', locatedVia, state.groundWarning);
     setStatus(
       locatedVia
-        ? `Skilteplan aflæst — punkt sat via ${locatedVia}. Ret evt. punktet eller tegn strækning og klik "Tjek busruter".`
-        : 'Skilteplan aflæst, men adressen kunne ikke findes på kortet. Tegn den spærrede strækning direkte på kortet.'
+        ? `Skilteplan aflæst — punkt sat via ${locatedVia}.${state.groundWarning ? ` ⚠️ ${state.groundWarning}.` : ''} Kontrollér evt. den røde strækning og klik "Tjek busruter".`
+        : 'Skilteplan aflæst, men adressen kunne ikke findes på kortet. Tegn den spærrede strækning direkte på kortet.',
+      !locatedVia
     );
   } catch (err) {
     const overloadHint = /503|timeout/i.test(err.message)
@@ -1837,31 +2945,42 @@ async function runAiAnalysis(localKey) {
   }
 }
 
-function renderAiBox(info, labelPrefix, locatedVia = '') {
+function renderAiBox(info, labelPrefix, locatedVia = '', warningMsg = '') {
   const aiBox = $('ai-box');
   const signsText = Array.isArray(info.signsFound) && info.signsFound.length ? info.signsFound.join(', ') : '';
   const o45Text =
     Array.isArray(info.closureLocations) && info.closureLocations.length ? info.closureLocations.join(' | ') : '';
   const headline = info.address || info.closedStreet || info.title || 'Skilteplan';
   const locSummary = locatedVia ? `📍 ${locatedVia}` : '⚠️ Ikke fundet automatisk — tegn strækningen på kortet';
+  const modelParts = [];
+  if (info._model) modelParts.push(`${info._model} (trin 1)`);
+  if (info._pass2Model) modelParts.push(`${info._pass2Model} (kortmatch)`);
+  const modelText = modelParts.join(' · ');
+  const usageText = formatUsageSummary(info._usages || (info._usage ? [info._usage] : []));
   const rows = [
-    info.title ? `<div><b>Plan:</b> ${info.title}</div>` : '',
-    info.address ? `<div><b>Adresse:</b> ${info.address}</div>` : '',
-    o45Text ? `<div><b>O45-spærringer:</b> ${o45Text}</div>` : '',
-    info.closedStreet ? `<div><b>Spærret vej:</b> ${info.closedStreet}</div>` : '',
-    info.closedDescription ? `<div><b>Strækning:</b> ${info.closedDescription}</div>` : '',
-    info.detourDescription ? `<div><b>Omkørsel:</b> ${info.detourDescription}</div>` : '',
-    info.blindVejInfo ? `<div><b>Blind vej:</b> ${info.blindVejInfo}</div>` : '',
-    signsText ? `<div><b>Fundne skilte:</b> ${signsText}</div>` : '',
-    `<div><b>Kortpunkt:</b> ${locSummary}</div>`,
+    info.title ? `<div><b>Plan:</b> ${escapeHtml(info.title)}</div>` : '',
+    info.address ? `<div><b>Adresse:</b> ${escapeHtml(info.address)}</div>` : '',
+    o45Text ? `<div><b>O45-spærringer:</b> ${escapeHtml(o45Text)}</div>` : '',
+    info.closedStreet ? `<div><b>Spærret vej:</b> ${escapeHtml(info.closedStreet)}</div>` : '',
+    info.closedDescription ? `<div><b>Strækning:</b> ${escapeHtml(info.closedDescription)}</div>` : '',
+    info.detourDescription ? `<div><b>Omkørsel:</b> ${escapeHtml(info.detourDescription)}</div>` : '',
+    info.blindVejInfo ? `<div><b>Blind vej:</b> ${escapeHtml(info.blindVejInfo)}</div>` : '',
+    signsText ? `<div><b>Fundne skilte:</b> ${escapeHtml(signsText)}</div>` : '',
+    modelText ? `<div><b>AI-model:</b> ${escapeHtml(modelText)}</div>` : '',
+    usageText ? `<div><b>AI-forbrug:</b> ${escapeHtml(usageText)}</div>` : '',
+    `<div><b>Kortpunkt:</b> ${escapeHtml(locSummary)}</div>`,
   ].filter(Boolean);
+  const warningHtml = warningMsg
+    ? `<div class="ai-warning-banner">⚠️ ${escapeHtml(warningMsg)}</div>`
+    : '';
+  const icon = escapeHtml(labelPrefix.split(' ')[0]);
 
   aiBox.innerHTML = `
     <details class="ai-details">
       <summary title="Klik for at se alle detaljer fra AI-aflæsningen">
         <div class="ai-summary-main">
-          <span class="ai-summary-title">${labelPrefix.split(' ')[0]} ${headline}</span>
-          <span class="ai-summary-sub">${locSummary}</span>
+          <span class="ai-summary-title">${icon} ${escapeHtml(headline)}</span>
+          <span class="ai-summary-sub">${escapeHtml(locSummary)}</span>
         </div>
         <span class="ai-summary-toggle">
           <span class="ai-toggle-more">Detaljer</span>
@@ -1873,63 +2992,14 @@ function renderAiBox(info, labelPrefix, locatedVia = '') {
         ${rows.join('')}
       </div>
     </details>
+    ${warningHtml}
   `;
   aiBox.classList.remove('hidden');
 }
 
-const DANISH_SIGNS_GUIDE = `Dansk skilteliste til vejarbejde (afmærkningsbekendtgørelsen):
-- HØJESTE PRIORITET — SKILTETS FAKTISKE PLACERING, PIL & VEJNAVNESKIFT VED KRYDS: Ignorér vejnavnet i projektets overskrift/titel OG i filnavnet på almindelige skilteplaner (brug KUN filnavn som vejnavne-hint på NT-omlægningskort med NT-logo)! Mange danske gader skifter navn på hver side af en krydsende hovedvej (fx "Lundevej" vest for Barfredsvej bliver til "Fasanvej" øst for Barfredsvej mod Ørnevej — og begge sider kan have husnummer 4-6!). Kig derfor altid visuelt på selve kortet, følg pilen fra hvert O45-/C21-skilt ind på den konkrete vej, tjek hvilken SIDE af hovedkrydset spærringen ligger på (mellem hvilke to tværveje/landemærker, fx mellem Barfredsvej og Ørnevej), og angiv altid de to nærmeste krydsende tværveje på hver side af spærringen i "betweenCrossStreets" (fx ["Barfredsvej", "Ørnevej"]).
-- O45 (rød/hvid afspærringsbom / spærrebom) markerer de PRÆCISE steder for spærringen! TÆL HVER ENESTE rød/hvide O45-bom på kortet — både vandrette og lodrette — OGSÅ hvis en O45-bom er lille (ofte med små gule lys/prikker) eller står lige under en gul F14-pil eller ved et vejnummer (fx "[585]") uden vejnavn lige ved siden af (følg i så fald vejnummeret/hovedvejen ud på hele planen for at finde vejnavnet, fx "Gærumvej"). Ved længere hovedgade-/bymidte-spærringer (fx byfest): følg hele den spærrede hovedgade ud til BEGGE yderender, så både første og sidste O45-kryds langs hovedgaden + spærrede sideveje kommer med i "closureLocations" (aldrig kun ét punkt i den ene ende). Skriv alle O45-steder i "closureLocations".
-- TVÆRVEJS-ENDE & SKJULTE HOVEDVEJSNAVNE: Når en tværvej forbinder to parallelle veje (fx en gennemgående hovedvej i nord og en parallel sidevej/kirkevej i syd), så tjek ALTID hvilken ende af tværvejen O45-bommen faktisk sidder i — forveksl IKKE et O45-kryds oppe på hovedvejen med L11 blind vej eller gule omkørselsskilte nede ved den parallelle sidevej! Hvis et skilt delvist dækker et vejnavn på hovedvejen (fx "...UMVEJ"), så følg den lige hovedvej ud mod venstre/højre på hele planen (Billede 1) for at læse det fulde vejnavn (fx "Tårsvej", "Skærumvej") i stedet for at genbruge en tilstødende sidevejs navn på alle O45-bomme.
-- ÅBENT VS. LUKKET KRYDS ("closedIntersections"): Hvis der kun står ÉN O45-bom på sidevejen før en hovedvej (fx på L.P. Houmøllers Vej før Gærumvej, eller på Rimmensgade før Rådhus Allé), er hovedvejen ÅBEN og skal IKKE i "closedIntersections". Hvis der derimod står TO O45-bomme i vinkel/på flere sider af selve krydset (fx både på tværvejen Elias Andersens Vej OG på L.P. Houmøllers Vej ved/syd for krydset), er SELVE KRYDSET spærret — skriv da krydset i "closedIntersections"!
-- RUNDT VEJARBEJDER-IKON & NT-OMLÆGNINGSKORT (NT-logo / MapCentia):
-  * Et rundt hvidt skilt med sort cirkel og en sort figur der graver med en skovl (ofte sammen med 1-2 rød/hvide O45-spærrebomme direkte på vejen) markerer PRÆCIS hvor spærringen/vejarbejdet er!
-  * Små grå tal-skjolde på kortet (fx [158], [200], [81]) og tal forrest i filnavnet (fx "158 Jyllandsvej.pdf", "81_Thomas Morilds Vej.pdf") er BUSRUTENUMRE — de må ALDRIG bruges som husnummer!
-  * Den mørkegrå/sorte streg er busrutens normale rute, og den røde stiplede streg er omkørslen. Spærrebommene og vejarbejder-ikonet sidder direkte på den spærrede strækning af den mørkegrå rute-streg.
-  * Pas særligt på PARALLELLE HOVEDVEJE (fx Mariagervej ved siden af Jyllandsvej): Tjek nøje hvilken af de parallelle veje den mørkegrå streg + spærrebommene faktisk ligger på (sammenhold vejnavnet langs den grå streg, omkørslen, søer/bassiner/kvarternavne og filnavnet — et vejnavn i filnavnet på et NT-kort er et stærkt hint til den spærrede vej, som du skal verificere visuelt mod kortet).
-  * Brug KUN husnumre i "closureLocations" hvis et husnummer rent faktisk står trykt på en bygning/parcel i selve kortet (aldrig busrutenumre eller gæt!). Hvis der ikke står husnumre ved O45-bommen, skriv i stedet de nærmeste RIGTIGE kryds eller nærmeste kvarter/stednavn langs selve den spærrede vej (fx "Jyllandsvej & Kirkedal, 9500 Hobro" eller "Jyllandsvej & Mariagervej, 9500 Hobro"). Skriv KUN "Vej A & Vej B" hvis Vej B faktisk møder eller ligger direkte ved den spærrede vej (aldrig en sidevej til en parallel hovedvej).
-- C21 / C22 (rød cirkel med hvid bjælke / indkørsel forbudt), N42/O44 eller røde tværstreger/markeringer hen over en vej (fx på Google Maps-omkørselskort) = fysisk SPÆRRET vej ("closedStreet" / "closedDescription").
-- RELATIV PLACERING PÅ LANDEVEJE ("relativeLocation"): Hvis spærringen (røde tværstreger, O45-bomme eller vejarbejder-ikon) ligger ude på en lang vej UDEN synligt husnummer og UDEN en navngivet sidevej lige ved spærringen (fx ved et vandløb/bro mellem to kryds):
-  * Opfind IKKE et falsk kryds eller husnummer i "closureLocations".
-  * Udfyld i stedet "relativeLocation": {"from": "nærmeste navngivne kryds i den ene ende (Vej A & Vej B, postnr by)", "to": "nærmeste navngivne kryds i den anden ende (Vej A & Vej C, postnr by)", "fraction": <målt tal mellem 0.05 og 0.95>, "sideRoadDir": "west"|"east"|"north"|"south"|null, "closureOffsetFromSideRoad": "north"|"south"|"east"|"west"|"at"|null}.
-  * Mål "fraction" NØJAGTIGT visuelt som pixel-forholdet langs vejen på oversigtskortet (Billede 1) fra "from" til spærringen delt med hele strækningen fra "from" til "to" (brug gerne omkørslens start- og slutkryds langs den spærrede vej).
-  * Kig nøje i nærbilledet (Billede 2) lige ved spærringen: Hvis en unavngiven sidevej/stikvej grener ud fra den spærrede vej lige ved/under/over spærringen, angiv hvilken retning sidevejen går i ("sideRoadDir": "west", "east", "north" eller "south"), og om spærringen ligger "north", "south", "east", "west" for eller "at" den sidevej ("closureOffsetFromSideRoad"). Ellers sæt begge til null. Hvis spærringen har et rigtigt navngivet kryds eller husnummer i "closureLocations", sæt "relativeLocation" til null.
-- L11 / L12 (blåt skilt med hvidt T og rød top) = BLIND VEJ ("blindVejInfo" — vejen er åben frem til spærringen).
-- O41 / gule skilte med sort pil eller gul linje = OMKØRSEL ("detourDescription") — må IKKE forveksles med selve spærringen.
-- LANDSBYER & POSTBYER ("locality"): Hvis vejarbejdet ligger i en landsby eller mindre by der deler postnummer med en større by (fx "Lendum" i postnummer "9870 Sindal"), SKAL du udfylde "locality": "Lendum" og ALTID medtage landsbynavnet i både "address" og "closureLocations" (fx "Søndergade & Kirkestræde, Lendum, 9870 Sindal") — skriv aldrig kun postbyen "9870 Sindal"! Læs desuden bogstaveringen på små/skrå gadenavne ekstra omhyggeligt (fx "Vaskerivej", "Skærumvej").
-- Sæt "address" til den vej, hvor skiltet/spærringen faktisk sidder + evt. landsby + postnr. og by (ikke automatisk hovedvejen fra titlen).`;
-
-const COPILOT_PROMPT = `Aflæs denne vejarbejds-skilteplan og svar KUN med en JSON-kodeblok i dette format (ingen ekstra forklaring):
-\`\`\`json
-{
-  "title": "projektnavn",
-  "locality": "landsby/bydel hvis forskellig fra postby (fx Lendum), ellers tom streng",
-  "address": "vejnavn + evt. husnr + evt. landsby + postnr + by",
-  "lat": null,
-  "lon": null,
-  "closureLocations": ["præcis adresse/husnr eller vejkryds (Vej A & Vej B, postnr by) ved hvert O45-skilt"],
-  "closedIntersections": ["kryds der selv er spærret af 2+ O45-bomme i vinkel (ellers tom liste [])"],
-  "betweenCrossStreets": ["nærmeste krydsende tværvej på den ene side af spærringen", "nærmeste krydsende tværvej på den anden side"],
-  "relativeLocation": null,
-  "signsFound": ["kort liste over hvilke skilte du ser og hvor"],
-  "closedStreet": "navn på spærret vej",
-  "closedDescription": "præcis strækning der er fysisk spærret (fra-til)",
-  "detourDescription": "gul omkørsel hvis vist, ellers tom streng",
-  "blindVejInfo": "hvor der er skiltet med blind vej"
-}
-\`\`\`
-${DANISH_SIGNS_GUIDE}
-VIGTIGT: "lat" og "lon" må KUN udfyldes hvis præcise GPS-koordinater står skrevet direkte på planen — ellers skal de være null.`;
-
 $('btn-copy-copilot-prompt').addEventListener('click', async () => {
   const extraInfo = $('extra-info-input')?.value.trim() || '';
-  const fullPrompt = [
-    COPILOT_PROMPT,
-    state.fileName ? `Filnavn: ${state.fileName}` : '',
-    extraInfo ? `Yderligere info: ${extraInfo}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  const fullPrompt = buildCopilotPrompt({ fileName: state.fileName, extraInfo });
   await navigator.clipboard.writeText(fullPrompt);
   setStatus('Prompt kopieret! Indsæt den i M365 Copilot sammen med din skilteplan.');
 });
@@ -1953,12 +3023,18 @@ async function applyCopilotText(raw) {
     info = { title: 'M365 Copilot', lat: coords.lat, lon: coords.lon, closedDescription: txt.slice(0, 200) };
   }
   state.aiInfo = info;
+  state.groundWarning = info?.confidence === 'low' ? 'Lav sikkerhed i Copilot-svaret — kontrollér placeringen på kortet' : '';
   const locatedVia = await locateFromAiInfo(info);
-  renderAiBox(info, '💼 M365 Copilot', locatedVia);
+  state.closureSource = 'copilot';
+  state.closureConfirmed = false;
+  captureAiBaseline(info, null);
+  updateClosureConfirmUI();
+  renderAiBox(info, '💼 M365 Copilot', locatedVia, state.groundWarning);
   setStatus(
     locatedVia
-      ? `Copilot-svar indlæst — punkt sat via ${locatedVia}. Tegn evt. den spærrede strækning på kortet og klik "Tjek busruter".`
-      : 'Copilot-svar indlæst, men adressen kunne ikke findes på kortet. Tegn strækningen direkte på kortet.'
+      ? `Copilot-svar indlæst — punkt sat via ${locatedVia}. Kontrollér evt. den røde strækning og klik "Tjek busruter".`
+      : 'Copilot-svar indlæst, men adressen kunne ikke findes på kortet. Tegn strækningen direkte på kortet.',
+    !locatedVia
   );
 }
 
@@ -1967,107 +3043,30 @@ $('copilot-paste-input').addEventListener('paste', () => {
   setTimeout(() => applyCopilotText($('copilot-paste-input').value), 50);
 });
 
-let cachedFlashModels = null;
-
-async function listGeminiFlashModels(apiKey) {
-  if (cachedFlashModels) return cachedFlashModels;
-  const fallback = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite'];
-  try {
-    const resp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
-    );
-    if (!resp.ok) return fallback;
-    const data = await resp.json();
-    const candidates = (data.models || [])
-      .filter(
-        (m) =>
-          Array.isArray(m.supportedGenerationMethods) &&
-          m.supportedGenerationMethods.includes('generateContent') &&
-          /gemini/i.test(m.name) &&
-          /flash/i.test(m.name) &&
-          !/image|tts|audio|live|thinking|omni/i.test(m.name)
-      )
-      .map((m) => m.name.replace(/^models\//, ''));
-    // Prefer numbered stable models first, then -latest, then preview/exp, then lite
-    candidates.sort((a, b) => {
-      const rank = (s) => (/lite/i.test(s) ? 3 : /preview|exp/i.test(s) ? 2 : /latest/i.test(s) ? 1 : 0);
-      const rDiff = rank(a) - rank(b);
-      if (rDiff !== 0) return rDiff;
-      return b.localeCompare(a);
-    });
-    cachedFlashModels = [...new Set([...candidates, ...fallback])];
-    return cachedFlashModels;
-  } catch {
-    return fallback;
+async function callGeminiDirect(
+  apiKey,
+  planImages,
+  extractedText,
+  onProgress,
+  cropBase64 = null,
+  cropMime = 'image/jpeg',
+  tier = 'pro',
+  fallbackApiKey = ''
+) {
+  const images = Array.isArray(planImages) ? planImages.filter((i) => i?.data) : [];
+  const prompt = buildAnalyzePlanPrompt({
+    planCount: images.length || 1,
+    hasCrop: Boolean(cropBase64),
+    extractedText: extractedText || '',
+  });
+  const parts = [{ text: prompt }];
+  for (const img of images) {
+    parts.push({ inline_data: { mime_type: img.mimeType || 'image/jpeg', data: img.data } });
   }
-}
-
-async function callGeminiDirect(apiKey, imageBase64, mimeType, extractedText, onProgress, cropBase64 = null, cropMime = 'image/jpeg') {
-  const cropHint = cropBase64
-    ? '\n- VIGTIGT OM BILLEDE 1 + BILLEDE 2 (HØJOPLØSELIGT NÆRBILLEDE): Billede 2 er et skarpt zoom-udsnit af arbejdsområdet. Brug BILLEDE 2 til nøjagtigt at aflæse O45-skilte, pilene og vejnavnene — men tjek ALTID også BILLEDE 1 (hele planen) for yderligere O45-skilte længere oppe/nede ad vejen, som evt. blev skåret af i nærbilledet, så ALLE spærrings-ender kommer med i "closureLocations".'
-    : '';
-  const prompt = `Du analyserer en dansk vejarbejds-skilteplan. Udtræk som ren JSON:
-{"title":"","locality":"","address":"","lat":null,"lon":null,"closureLocations":[],"closedIntersections":[],"betweenCrossStreets":[],"relativeLocation":null,"signsFound":[],"closedStreet":"","closedDescription":"","detourDescription":"","blindVejInfo":""}
-${DANISH_SIGNS_GUIDE}
-VIGTIGT:
-- Start med at tælle ALLE rød/hvide O45-spærrebomme (både vandrette og lodrette — også dem lige under en gul F14-pil eller ved et vejnummer som [585]!), C21-skilte og runde sort/hvide vejarbejder-ikoner (figur med skovl, fx på NT-kort). Hvis en hovedvej ved en O45-bom kun viser et vejnummer (fx 585) i nærbilledet, så find vejens rigtige navn (fx Gærumvej) på billede 1 (hele planen).
-- List konkrete skilte og præcis hvor de sidder i "signsFound" (fx "O45 ved L.P. Houmøllers Vej/Gærumvej", "O45 ved Niels Hjørnes Vej", "2x O45 i krydset Elias Andersens Vej").
-- Skriv placeringen af hvert O45-skilt / vejarbejder-ikon i "closureLocations" som en REN søgbar adresse eller et rent RIGTIGT kryds — fx "Rimmensgade 20, 9900 Frederikshavn" eller "L.P. Houmøllers Vej & Gærumvej, 9900 Frederikshavn". Skriv ALDRIG ord som "ud for", "ca.", "omkring", intervaller som "nr. 20-25", eller opfundne kryds der ikke mødes på kortet.
-- Hvis 2+ O45-bomme står i vinkel omkring selve et kryds (så tværvejen også spærres i krydset), skriv da det kryds i "closedIntersections" (ellers lad "closedIntersections" være []).
-- Lad IKKE projektets titel bestemme "closedStreet" eller "address" — brug kun titlen til by og postnummer, og sæt "closedStreet"/"address" ud fra hvor O45-skiltene faktisk sidder.
-- "lat" og "lon" MÅ KUN udfyldes hvis præcise GPS-koordinater (WGS84, fx 56.xxxx, 9.xxxx) står skrevet direkte på planen eller i teksten. Ellers SKAL "lat" og "lon" være null!${cropHint}
-${extractedText ? `PDF-tekst:\n${extractedText.slice(0, 2500)}` : ''}`;
-  const parts = [
-    { text: prompt },
-    { inline_data: { mime_type: mimeType, data: imageBase64 } },
-  ];
   if (cropBase64) {
     parts.push({ inline_data: { mime_type: cropMime || 'image/jpeg', data: cropBase64 } });
   }
-  const bodyStr = JSON.stringify({
-    contents: [{ parts }],
-    generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
-  });
-
-  const tryModel = async (version, model) => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 25000);
-    try {
-      return await fetch(
-        `https://generativelanguage.googleapis.com/${version}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        { method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyStr, signal: controller.signal }
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-
-  const models = await listGeminiFlashModels(apiKey);
-  let lastError = 'Ingen tilgængelig Gemini Flash-model fundet.';
-  for (const model of models.slice(0, 6)) {
-    if (onProgress) onProgress(model);
-    let resp;
-    try {
-      resp = await tryModel('v1beta', model);
-    } catch (err) {
-      lastError = err.name === 'AbortError' ? `Timeout efter 25s (${model})` : err.message;
-      continue;
-    }
-    if (resp.ok) {
-      const data = await resp.json();
-      return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
-    }
-    let detail = `HTTP ${resp.status} (${model})`;
-    try {
-      const errData = await resp.json();
-      if (errData?.error?.message) detail += `: ${errData.error.message}`;
-    } catch {}
-    lastError = detail;
-    if (![404, 429, 500, 503].includes(resp.status)) {
-      throw new Error(detail);
-    }
-  }
-  throw new Error(lastError);
+  return callGeminiGenerate({ apiKey, fallbackApiKey, parts, tier, onProgress, maxModels: 6 });
 }
 
 // =========================================================================
@@ -2106,9 +3105,10 @@ function pickOsmGridConfig() {
       if (d > maxSpan) maxSpan = d;
     }
   }
-  if (maxSpan > 3600) return null; // Very long rural corridor (>3.6 km), keep Pass 1
-  if (maxSpan > 2200) return { zoom: 14, spanTiles: 3, overpassRadius: 0 };
-  if (maxSpan > 900) return { zoom: 15, spanTiles: 3, overpassRadius: 0 };
+  if (maxSpan > 8000) return null; // Very long rural corridor (>8 km), keep Pass 1
+  if (maxSpan > 4200) return { zoom: 13, spanTiles: 4, overpassRadius: 0 };
+  if (maxSpan > 2200) return { zoom: 14, spanTiles: 4, overpassRadius: 0 };
+  if (maxSpan > 900) return { zoom: 15, spanTiles: 4, overpassRadius: 0 };
   if (maxSpan > 420) return { zoom: 16, spanTiles: 4, overpassRadius: 700 };
   return { zoom: 17, spanTiles: 4, overpassRadius: 380 };
 }
@@ -2163,11 +3163,11 @@ async function fetchOsmRoadGraph(centerLat, centerLon, radiusM, meta, preferredS
   }
   if (!elements) return { ways: [], junctions: [] };
 
-  const skipHw = /^(footway|cycleway|path|steps|pedestrian|proposed|construction|bridleway|track)$/i;
+  const skipHw = /^(footway|cycleway|path|steps|proposed|construction|bridleway|track)$/i;
   const ways = elements.filter((e) => {
     const hw = e.tags?.highway || '';
     if (e.type !== 'way' || !hw || skipHw.test(hw)) return false;
-    if (hw === 'service' && !e.tags?.name) return false; // keep named service streets like Vaskerivej
+    if ((hw === 'service' || hw === 'pedestrian') && !e.tags?.name) return false; // keep named service & pedestrian streets (gågader)
     return Array.isArray(e.geometry) && e.geometry.length >= 2;
   });
 
@@ -2501,6 +3501,9 @@ async function buildOsmGridReference(centerLat, centerLon, cfg, preferredStreets
   } catch {
     return null;
   }
+  if (Array.isArray(graph.ways) && graph.ways.length) {
+    state.lastOsmWays = graph.ways;
+  }
   return {
     base64: dataUrl.split(',')[1],
     mimeType: 'image/jpeg',
@@ -2508,63 +3511,6 @@ async function buildOsmGridReference(centerLat, centerLon, cfg, preferredStreets
     junctions: graph.junctions,
     ways: graph.ways,
   };
-}
-
-function buildVisualGroundPrompt(hasCrop, info, junctions = []) {
-  const planDesc = hasCrop
-    ? 'BILLEDE 1 er hele skilteplanen og BILLEDE 2 er et skarpt nærbillede af spærringen.'
-    : 'BILLEDE 1 er skilteplanen.';
-  const hintParts = [];
-  if (info?.closedStreet) hintParts.push(`Foreløbig vej: ${info.closedStreet}`);
-  if (info?.closedDescription) hintParts.push(`Foreløbig beskrivelse: ${info.closedDescription}`);
-  const hintLine = hintParts.length ? `\nKontekst fra trin 1: ${hintParts.join(' | ')}` : '';
-  const junctionBlock = junctions.length
-    ? `\nNUMMEREREDE VEJKRYDS PÅ OPENSTREETMAP-KORTET (mørkeblå nummererede cirkler):\n${junctions
-        .map((j) => `#${j.id}: ${j.names.join(' & ') || 'Vejkryds'}${j.isRoundabout ? ' (rundkørsel)' : ''}`)
-        .join('\n')}\n`
-    : '';
-  return `Du sammenligner to kort over det SAMME område i Danmark:
-- ${planDesc}
-- DET SIDSTE BILLEDE er et skarpt OpenStreetMap-kort over samme område med et blåt koordinatgitter (X: 0..1000 venstre→højre, Y: 0..1000 top→bund)${junctions.length ? ' samt nummererede mørkeblå cirkler (#1, #2, ...) på hvert vejkryds' : ''}.
-${junctionBlock}
-OPGAVE:
-1. Tjek om skilteplanen og OpenStreetMap-kortet viser samme område ("mapMatches": true/false).
-2. Find HVER ENESTE fysiske spærring på skilteplanen: rød/hvide O45-spærrebomme (også små bomme med gule lys/prikker eller C21-skilte i den fjerne ende af hovedgaden — tjek NØJE i nærbilledet Billede 2 ved rundkørsler og ved siden af gule omkørselspile, så en lille rød/hvid O45-bom på hovedgaden IKKE forveksles med et rent omkørselsskilt!), røde afspærringsstreger hen over en vej, eller rundt sort/hvidt vejarbejder-ikon (på NT-kort sidder spærringen på den mørkegrå busrute-streg, IKKE på den røde stiplede omkørsel!).
-   - IGNORÉR blå L11/L12 "blind vej"-skilte og gule/grønne/røde stiplede omkørsler (fx gule O41/F14-skilte ude på sideveje som Bredgade/Aagade/Skolevej/Kattedamsvej) — de markerer IKKE selve spærringen!
-3. Tjek om SAMTLIGE fysiske O45-spærrebomme (IKKE gule omkørselsskilte!) ligger synligt inden for OpenStreetMap-kortet:
-   - KUN hvis en fysisk rød/hvid O45-bom ligger uden for kanten af OpenStreetMap-kortet, sæt "needsWiderMap": true og "shiftDirection" ("north"|"south"|"east"|"west"|"northeast"|"northwest"|"southeast"|"southwest"); ellers ALTID "needsWiderMap": false og "shiftDirection": null.
-4. Match hver O45-bom / spærring NØJAGTIGT over på OpenStreetMap-kortet (sammenlign husnumre, bygninger, rundkørsler, sideveje, søer, kirker og krydsnumre) og aflæs dens nøjagtige (x, y) i 0..1000 i "o45Markers".
-5. Angiv alle fysisk SPÆRREDE vejstrækninger i "closedSegments":
-   - INGEN FALSKE BAGVEJS-LØKKER: Forbind ALDRIG to sidevejs-bomme (fx en bom på Kattedamsvej lige øst for Østergade og en bom på Torveallé lige øst for Østergade) ad en parallel bagvej/sidegade (fx Torveallé eller Mortensgade), medmindre der faktisk er spærret langs selve bagvejen! En O45-bom lige ved en sidevejs udmunding i den spærrede hovedgade spærrer kun selve indkørslen (en kort sidegren på 15-35 m fra hovedgadekrydset), IKKE hele sidevejen rundt til næste vej. Forbind derimod HOVEDGADEN hele vejen fra nord-/vest-endens O45-bom til syd-/øst-endens O45-bom!
-   - VIGTIG REGEL OM "startNode" OG "endNode": Udfyld KUN "startNode" eller "endNode" med et kryds-ID (#), hvis O45-bommen for DEN ende faktisk står LIGE VED dét kryds (inden for ~25 m)!
-     * Hvis en O45-bom står MIDT PÅ VEJEN mellem to kryds (fx på en etape ud for et bestemt husnummer som nr. 20 eller nr. 32/36, langt fra nærmeste kryds), SKAL den ende have "startNode": null (eller "endNode": null), og dens præcise [x, y] aflæst fra husnumrene på OpenStreetMap-kortet SKAL stå i "points" (stræk ALDRIG stregen helt ud til et kryds hvor der kun er L11 blind vej!).
-     * Når en ende ER ved et kryds (#): sæt "startOpen": true (eller "endOpen": true) hvis selve krydset er ÅBENT for trafik/omkørsel (fx O45-bom lige før en åben hovedvej eller krydsende vej); sæt false hvis selve krydset er fysisk spærret.
-   - KORT SIDEGREN / SIDEVEJ TIL SPÆRRET HOVEDGADE:
-     * Hvis en O45-bom står ved et kryds et stykke inde ad en sidevej (fx på Viaduktvej ved Postvænget, vest for den spærrede hovedgade Østergade), skal hele sidevejsstykket forbindes SAMMENHÆNGENDE IND MOD den spærrede hovedgade (sæt "startNode" til sidevejskrydset med "startOpen": true hvis det ydre sidevejskryds er åbent, og "endNode" til krydset på hovedgaden med "endOpen": false fordi hovedgadekrydset ER spærret!) — peg ALDRIG stregen ud i den åbne retning væk fra hovedgaden!
-     * Sæt ALDRIG en spærret hovedgade op i 2 adskilte stykker omkring en spærret rundkørsel midt på hovedgaden — lad hovedgaden være ÉT samlet segment fra dens nord-/vest-ende til dens syd-/øst-ende lige gennem den spærrede rundkørsel!
-     * Hvis en O45-bom blot står lige ved selve udmundingen (0-12 m) af en åben sidevej ind mod en allerede spærret hovedgade/rundkørsel (fx på Torveallé lige ved rundkørslen, hvor busstoppet og resten af Torveallé er åbent), skal du IKKE tegne en lang 30-40 m arm ud ad den åbne sidevej! Tilføj kun en kort sidegren når O45-bommen faktisk står 15-40 m inde på sidevejen (fx Kammervej NORD for et kryds): sæt "startNode" til kryds-ID'et, "endNode": null, eksakt "roadName", "direction", "metersFromNode" og "points". Sæt "startOpen": false når hovedvejen/krydset ved startNode også er spærret, og "startOpen": true kun når hovedvejen ved startNode er åben.${hintLine}
-
-Svar KUN med ren JSON:
-{
-  "mapMatches": true,
-  "needsWiderMap": false,
-  "shiftDirection": null,
-  "o45Markers": [{"label": "præcist vejnavn/kryds fra OpenStreetMap-kortet", "x": 500, "y": 500}],
-  "closedSegments": [
-    {
-      "road": "vejnavn(e) fra OpenStreetMap-kortet",
-      "roadName": "eksakt navn på sidegren hvis sidegren, ellers tom streng",
-      "startNode": null,
-      "startOpen": false,
-      "endNode": null,
-      "endOpen": false,
-      "direction": null,
-      "metersFromNode": null,
-      "points": [[x1, y1], [x2, y2]]
-    }
-  ],
-  "notes": "kort forklaring af det visuelle match"
-}`;
 }
 
 function compassToVec(dir) {
@@ -2653,10 +3599,86 @@ function traceBranchOnOsmWays(startNode, roadName, dirVec, endHintPt, targetMete
   return slicePolyByDistance(winner.ray, d0, d1, refLat);
 }
 
+function parseNodeId(val) {
+  if (val == null || val === '') return null;
+  const n = Number(String(val).replace(/^#/, '').trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+function projectPairOntoOsmWay(pA, pB, ways, preferredRoadName = '') {
+  if (!pA || !pB || !Array.isArray(ways) || !ways.length) return null;
+  const directDist = distMeters(pA, pB);
+  if (directDist < 4 || directDist > 1200) return null;
+  const prefNorms = String(preferredRoadName || '')
+    .split(/[/+,&]|\bog\b/i)
+    .map(normStreetName)
+    .filter((s) => s.length >= 3);
+  const matchesPref = (wNorm) =>
+    Boolean(wNorm && prefNorms.length && prefNorms.some((p) => wNorm === p || wNorm.includes(p) || p.includes(wNorm)));
+
+  let best = null;
+  let bestScore = Infinity;
+  for (const w of ways) {
+    const geom = w.geometry || [];
+    if (geom.length < 2) continue;
+    const hw = w.tags?.highway || '';
+    const isServiceOrPed = hw === 'service' || hw === 'pedestrian';
+    const wPts = geom.map((g) => [Number(g.lat.toFixed(6)), Number(g.lon.toFixed(6))]);
+    const projA = distanceAlongPolyToPoint(wPts, [pA.lat, pA.lon], pA.lat);
+    const projB = distanceAlongPolyToPoint(wPts, [pB.lat, pB.lon], pA.lat);
+    if (projA.perpDist > 28 || projB.perpDist > 28) continue;
+    const span = Math.abs(projB.distAlong - projA.distAlong);
+    if (span < 4 || span > Math.max(directDist * 1.65, directDist + 60)) continue;
+    const wNorm = normStreetName(w.tags?.name || '');
+    const isPref = matchesPref(wNorm);
+    const score = projA.perpDist + projB.perpDist + (isServiceOrPed && !isPref ? 35 : 0) - (isPref ? 16 : 0);
+    if (score < bestScore) {
+      bestScore = score;
+      const d0 = Math.min(projA.distAlong, projB.distAlong);
+      const d1 = Math.max(projA.distAlong, projB.distAlong);
+      const sliced = slicePolyByDistance(wPts, d0, d1, pA.lat);
+      best = projA.distAlong <= projB.distAlong ? sliced : [...sliced].reverse();
+    }
+  }
+  return best && best.length >= 2 ? best : null;
+}
+
+function buildCenteredNodeClosure(node, ways, preferredRoadName = '', halfLenM = 14) {
+  if (!node || !Array.isArray(ways) || !ways.length) return null;
+  const prefNorms = String(preferredRoadName || '')
+    .split(/[/+,&]|\bog\b/i)
+    .map(normStreetName)
+    .filter((s) => s.length >= 3);
+  const matchesPref = (wNorm) =>
+    Boolean(wNorm && prefNorms.length && prefNorms.some((p) => wNorm === p || wNorm.includes(p) || p.includes(wNorm)));
+
+  let best = null;
+  let bestScore = Infinity;
+  for (const w of ways) {
+    const geom = w.geometry || [];
+    if (geom.length < 2) continue;
+    const isService = (w.tags?.highway || '') === 'service';
+    const wPts = geom.map((g) => [Number(g.lat.toFixed(6)), Number(g.lon.toFixed(6))]);
+    const proj = distanceAlongPolyToPoint(wPts, [node.lat, node.lon], node.lat);
+    if (proj.perpDist > 22) continue;
+    const total = polyLengthM(wPts, node.lat);
+    if (total < 10) continue;
+    const wNorm = normStreetName(w.tags?.name || '');
+    const score = proj.perpDist + (isService ? 35 : 0) - (matchesPref(wNorm) ? 18 : 0);
+    if (score < bestScore) {
+      bestScore = score;
+      const d0 = Math.max(0, proj.distAlong - halfLenM);
+      const d1 = Math.min(total, proj.distAlong + halfLenM);
+      if (d1 - d0 >= 6) best = slicePolyByDistance(wPts, d0, d1, node.lat);
+    }
+  }
+  return best && best.length >= 2 ? best : null;
+}
+
 function routeBetweenPtsOnOsmWays(pA, pB, ways, preferredRoadName = '') {
   if (!pA || !pB || !Array.isArray(ways) || !ways.length) return null;
   const directDist = distMeters(pA, pB);
-  if (directDist < 6 || directDist > 4500) return null;
+  if (directDist < 4 || directDist > 12000) return null;
 
   const prefNorms = String(preferredRoadName || '')
     .split(/[/+,&]|\bog\b/i)
@@ -2675,11 +3697,12 @@ function routeBetweenPtsOnOsmWays(pA, pB, ways, preferredRoadName = '') {
     const geom = w.geometry || [];
     if (nodes.length < 2 || geom.length < 2) continue;
     const hw = w.tags?.highway || '';
-    const isService = hw === 'service';
+    const isServiceOrPed = hw === 'service' || hw === 'pedestrian';
     const isRoundabout = w.tags?.junction === 'roundabout';
     const wNorm = normStreetName(w.tags?.name || '');
     const isPref = matchesPref(wNorm);
-    const mult = isService ? 4.5 : isPref || isRoundabout ? 0.62 : prefNorms.length === 1 && wNorm ? 1.65 : 1.0;
+    const mult =
+      isServiceOrPed && !isPref ? 4.5 : isPref || isRoundabout ? 0.62 : prefNorms.length === 1 && wNorm ? 1.65 : 1.0;
 
     for (let i = 0; i < nodes.length; i++) {
       const nid = nodes[i];
@@ -2688,8 +3711,8 @@ function routeBetweenPtsOnOsmWays(pA, pB, ways, preferredRoadName = '') {
       if (!nodeCoords.has(nid)) {
         nodeCoords.set(nid, { lat: g.lat, lon: g.lon });
         nodePreferred.set(nid, false);
-        nodeServiceOnly.set(nid, isService);
-      } else if (!isService) {
+        nodeServiceOnly.set(nid, isServiceOrPed && !isPref);
+      } else if (!(isServiceOrPed && !isPref)) {
         nodeServiceOnly.set(nid, false);
       }
       if (isPref) nodePreferred.set(nid, true);
@@ -2731,7 +3754,11 @@ function routeBetweenPtsOnOsmWays(pA, pB, ways, preferredRoadName = '') {
 
   const startNid = pickNode(pA);
   const endNid = pickNode(pB);
-  if (startNid == null || endNid == null || startNid === endNid) return null;
+  if (startNid == null || endNid == null || startNid === endNid) {
+    // Both points fall near the same OSM node (e.g. short 15-35 m closure across a T-junction on a straight road):
+    // project directly onto the underlying OSM way polyline instead of failing!
+    return projectPairOntoOsmWay(pA, pB, ways, preferredRoadName);
+  }
 
   // Dijkstra on small local road graph (< ~1500 nodes)
   const dist = new Map([[startNid, 0]]);
@@ -2837,10 +3864,10 @@ async function routeClosurePair(pA, pB, ways = [], preferredRoadName = '') {
   if (osmPath && osmPath.length >= 2) return osmPath;
 
   const directDist = distMeters(pA, pB);
-  const fwd = await snapClosureLineToRoad([pA, pB], 4500);
+  const fwd = await snapClosureLineToRoad([pA, pB], 12000, preferredRoadName);
   const fwdLen = fwd.length >= 2 ? polyLengthM(fwd, pA.lat) : Infinity;
   if (fwdLen > Math.max(directDist * 1.22, directDist + 28)) {
-    const rev = await snapClosureLineToRoad([pB, pA], 4500);
+    const rev = await snapClosureLineToRoad([pB, pA], 12000, preferredRoadName);
     const revLen = rev.length >= 2 ? polyLengthM(rev, pA.lat) : Infinity;
     if (rev.length >= 2 && revLen < fwdLen) {
       return [...rev].reverse();
@@ -2890,13 +3917,65 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = [], shar
   for (const pair of rawPts) {
     const x = Number(Array.isArray(pair) ? pair[0] : pair?.x);
     const y = Number(Array.isArray(pair) ? pair[1] : pair?.y);
-    if (Number.isFinite(x) && Number.isFinite(y) && x >= 5 && x <= 995 && y >= 5 && y <= 995) {
-      latLngPts.push(gridXYToLatLon(x, y, osmGrid.meta));
+    if (Number.isFinite(x) && Number.isFinite(y) && x >= 0 && x <= 1000 && y >= 0 && y <= 1000) {
+      const cx = Math.max(2, Math.min(998, x));
+      const cy = Math.max(2, Math.min(998, y));
+      latLngPts.push(gridXYToLatLon(cx, cy, osmGrid.meta));
     }
   }
 
-  const startNode = seg?.startNode != null ? byId.get(Number(seg.startNode)) : null;
-  const endNode = seg?.endNode != null ? byId.get(Number(seg.endNode)) : null;
+  const startId = parseNodeId(seg?.startNode);
+  const endId = parseNodeId(seg?.endNode);
+  let startNode = startId != null ? byId.get(startId) : null;
+  let endNode = endId != null ? byId.get(endId) : null;
+
+  // Deterministic side-street junction correction:
+  // If startNode and endNode do not share a street name (e.g. side street connected to a distant roundabout on the main street),
+  // check if there is a direct junction sharing one street with startNode and one with endNode that gives a >= 20% shorter direct route.
+  if (startNode && endNode && startNode.id !== endNode.id && junctions.length && ways.length) {
+    const startNorms = new Set((startNode.names || []).map(normStreetName).filter(Boolean));
+    const endNorms = new Set((endNode.names || []).map(normStreetName).filter(Boolean));
+    const shareDirectly = [...startNorms].some((n) => endNorms.has(n));
+    if (!shareDirectly && startNorms.size && endNorms.size) {
+      const origDist = distMeters(startNode, endNode);
+      if (origDist >= 60 && origDist <= 280) {
+        const directCand = junctions
+          .filter((j) => {
+            if (j.id === startNode.id || j.id === endNode.id) return false;
+            const jNorms = (j.names || []).map(normStreetName).filter(Boolean);
+            const hitsStart = jNorms.some((n) => startNorms.has(n));
+            const hitsEnd = jNorms.some((n) => endNorms.has(n));
+            return hitsStart && hitsEnd;
+          })
+          .sort((a, b) => distMeters(startNode, a) - distMeters(startNode, b))[0];
+        if (directCand) {
+          const candDist = distMeters(startNode, directCand);
+          if (candDist >= 18 && candDist <= origDist * 0.8) {
+            const sharedSideRoad = (directCand.names || []).find((n) => startNorms.has(normStreetName(n))) || segRoadHint;
+            const candPath = routeBetweenPtsOnOsmWays(startNode, directCand, ways, sharedSideRoad);
+            const origPath = routeBetweenPtsOnOsmWays(startNode, endNode, ways, segRoadHint);
+            if (
+              candPath &&
+              candPath.length >= 2 &&
+              (!origPath || polyLengthM(candPath, startNode.lat) <= polyLengthM(origPath, startNode.lat) * 0.82)
+            ) {
+              endNode = directCand;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Case A0: Same-junction / tight intersection closure (e.g. 3 O45 barriers surrounding one T-junction)
+  if (startNode && endNode && startNode.id === endNode.id) {
+    if (latLngPts.length >= 2 && distMeters(latLngPts[0], latLngPts[latLngPts.length - 1]) >= 5) {
+      const snappedTight = await snapPass2Segment(latLngPts, ways, segRoadHint);
+      if (snappedTight && snappedTight.length >= 2) return snappedTight;
+    }
+    const centered = buildCenteredNodeClosure(startNode, ways, segRoadHint, 15);
+    if (centered && centered.length >= 2) return centered;
+  }
 
   // Case A: Main segment anchored between two numbered junctions (e.g. #2 Enghavevej -> #11 Møllegade)
   if (startNode && endNode && startNode.id !== endNode.id) {
@@ -2967,13 +4046,13 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = [], shar
     const pFirst = latLngPts[0];
     const pLast = latLngPts[latLngPts.length - 1];
     const midPt = distMeters(pFirst, anchorNode) >= distMeters(pLast, anchorNode) ? pFirst : pLast;
-    if (distMeters(midPt, anchorNode) >= 18) {
+    if (distMeters(midPt, anchorNode) >= 8) {
       const routePts = await routeClosurePair(midPt, anchorNode, ways, segRoadHint);
       if (routePts.length >= 2) {
         const refLat = routePts[0][0];
         const totalLen = polyLengthM(routePts, refLat);
         const endTrim = anchorOpen && totalLen > 32 ? openInsetForNode(anchorNode) : 0;
-        if (totalLen - endTrim >= 10) {
+        if (totalLen - endTrim >= 5) {
           return slicePolyByDistance(routePts, 0, totalLen - endTrim, refLat);
         }
       }
@@ -3000,23 +4079,42 @@ async function buildPreciseSegmentFromGround(seg, osmGrid, o45Markers = [], shar
 
   // Case C: Fallback to free (x, y) coordinates snapped via undirected OSM graph / clean 2-point OSRM
   if (latLngPts.length >= 2) {
-    return await snapPass2Segment(latLngPts, ways, segRoadHint);
+    let snapped = await snapPass2Segment(latLngPts, ways, segRoadHint);
+    if (snapped && snapped.length >= 2) {
+      const refLat = snapped[0][0];
+      if (Boolean(seg?.startOpen) && polyLengthM(snapped, refLat) > 42) {
+        snapped = trimPolyEnd(snapped, 14, false, refLat);
+      }
+      if (Boolean(seg?.endOpen) && polyLengthM(snapped, refLat) > 42) {
+        snapped = trimPolyEnd(snapped, 14, true, refLat);
+      }
+    }
+    return snapped;
   }
   return null;
 }
 
-async function callGeminiVisualGround(apiKey, osmGrid, info, onProgress) {
-  const effCropBase64 = state.cropBase64 || state.autoCropBase64;
-  const effCropMime = state.cropBase64 ? state.cropMime : state.autoCropMime;
-  const prompt = buildVisualGroundPrompt(Boolean(effCropBase64), info, osmGrid.junctions);
+async function callGeminiVisualGround(apiKey, osmGrid, info, onProgress, tier = 'pro', fallbackApiKey = '') {
+  const planImages = getPlanImagesForAi();
+  const planCount = planImages.length || 1;
+  const effCropBase64 = state.cropBase64 || (planCount === 1 ? state.autoCropBase64 : null);
+  const effCropMime = state.cropBase64 ? state.cropMime : planCount === 1 ? state.autoCropMime : null;
+  const prompt = buildVisualGroundPrompt({
+    planCount,
+    hasCrop: Boolean(effCropBase64),
+    info,
+    junctions: osmGrid.junctions,
+  });
   if (state.hasServerApi) {
     const resp = await fetch('/api/ground-plan', {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         ...(apiKey ? { 'x-gemini-key': apiKey } : {}),
+        ...(fallbackApiKey ? { 'x-gemini-fallback-key': fallbackApiKey } : {}),
       },
       body: JSON.stringify({
+        images: planImages,
         imageBase64: state.imageBase64,
         mimeType: state.imageMime,
         cropBase64: effCropBase64,
@@ -3024,45 +4122,39 @@ async function callGeminiVisualGround(apiKey, osmGrid, info, onProgress) {
         osmBase64: osmGrid.base64,
         osmMime: osmGrid.mimeType,
         prompt,
+        modelTier: tier,
       }),
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (err?.error) msg = err.error;
+      } catch {}
+      throw new Error(msg);
+    }
     return await resp.json();
   }
 
-  const parts = [
-    { text: prompt },
-    { inline_data: { mime_type: state.imageMime, data: state.imageBase64 } },
-  ];
+  const parts = [{ text: prompt }];
+  for (const img of planImages) {
+    parts.push({ inline_data: { mime_type: img.mimeType || 'image/jpeg', data: img.data } });
+  }
   if (effCropBase64) {
     parts.push({ inline_data: { mime_type: effCropMime || 'image/jpeg', data: effCropBase64 } });
   }
   parts.push({ inline_data: { mime_type: osmGrid.mimeType, data: osmGrid.base64 } });
 
-  const bodyStr = JSON.stringify({
-    contents: [{ parts }],
-    generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
+  return callGeminiGenerate({
+    apiKey,
+    fallbackApiKey,
+    parts,
+    tier,
+    onProgress: (model) => {
+      if (onProgress) onProgress(`🗺️ Finjusterer spærring mod OpenStreetMap (${model})...`);
+    },
+    maxModels: 5,
   });
-
-  const models = await listGeminiFlashModels(apiKey);
-  for (const model of models.slice(0, 4)) {
-    if (onProgress) onProgress(`🗺️ Finjusterer spærring mod OpenStreetMap (${model})...`);
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 25000);
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        { method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyStr, signal: controller.signal }
-      );
-      clearTimeout(timer);
-      if (resp.ok) {
-        const data = await resp.json();
-        return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
-      }
-      if (![404, 429, 500, 503].includes(resp.status)) return null;
-    } catch {}
-  }
-  return null;
 }
 
 async function snapPointNearestRoadOSRM(pt) {
@@ -3089,14 +4181,19 @@ async function snapPass2Segment(latLngPts, ways = [], preferredRoadName = '') {
   const pStart = latLngPts[0];
   const pEnd = latLngPts[latLngPts.length - 1];
   const directDist = distMeters(pStart, pEnd);
-  if (directDist < 8 || directDist > 4500) return null;
+  if (directDist < 5 || directDist > 12000) return null;
 
   // Always start with clean 2-point routing (undirected OSM graph first, then bidirectional OSRM)
-  // so noisy AI intermediate points never pull the closure into parking lots or side-street detours.
+  // so noisy AI intermediate points never pull the closure into parking lots or parallel backstreet detours.
   const twoPt = await routeClosurePair(pStart, pEnd, ways, preferredRoadName);
   const twoPtLen = twoPt.length >= 2 ? polyLengthM(twoPt, pStart.lat) : Infinity;
   if (twoPt.length >= 2 && twoPtLen <= Math.max(directDist * 1.65, directDist + 90)) {
-    // Only split via a true corner waypoint if an intermediate point is > 60 m off the direct 2-point route
+    // If the direct 2-point route already closely follows the straight line between endpoints,
+    // keep it clean and never let an off-axis intermediate point drag it onto a parallel street.
+    if (twoPtLen <= Math.max(directDist * 1.28, directDist + 45)) {
+      return twoPt;
+    }
+    // Only split via a true corner waypoint if the 2-point route itself had to bend AND an intermediate point is > 75 m off
     if (latLngPts.length > 2) {
       let worstCorner = null;
       let worstPerp = 0;
@@ -3107,13 +4204,13 @@ async function snapPass2Segment(latLngPts, ways = [], preferredRoadName = '') {
           worstCorner = latLngPts[i];
         }
       }
-      if (worstCorner && worstPerp > 60) {
+      if (worstCorner && worstPerp > 75) {
         const leg1 = await routeClosurePair(pStart, worstCorner, ways, preferredRoadName);
         const leg2 = await routeClosurePair(worstCorner, pEnd, ways, preferredRoadName);
         if (leg1.length >= 2 && leg2.length >= 2) {
           const combined = [...leg1, ...leg2.slice(1)];
           const combLen = polyLengthM(combined, pStart.lat);
-          if (combLen <= Math.max(directDist * 2.1, directDist + 160)) return combined;
+          if (combLen <= Math.max(directDist * 1.85, directDist + 130)) return combined;
         }
       }
     }
@@ -3240,9 +4337,9 @@ function healClosureSegments(validSegments, ways = []) {
   return segs;
 }
 
-async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
+async function refineClosureWithOsmVisualGround(localKey, info, onProgress, tier = 'pro', fallbackKey = '') {
   const cfg = pickOsmGridConfig();
-  if (!cfg) return null;
+  if (!cfg) return { ok: false, reason: 'strækningen er over 8 km' };
 
   // Compute center of Pass 1 closure (or marker center)
   let centerLat = state.lat;
@@ -3256,52 +4353,92 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
 
   const preferredStreets = extractPreferredStreets(info);
   let osmGrid = await buildOsmGridReference(centerLat, centerLon, cfg, preferredStreets);
-  if (!osmGrid) return null;
+  if (!osmGrid) return { ok: false, reason: 'kunne ikke hente OpenStreetMap-kortfliser' };
 
-  let ground = await callGeminiVisualGround(localKey, osmGrid, info, onProgress);
+  const pass2Usages = [];
+  let ground = await callGeminiVisualGround(localKey, osmGrid, info, onProgress, tier, fallbackKey);
+  if (ground?._usage) pass2Usages.push(ground._usage);
 
-  // Only auto-widen from zoom 17 -> zoom 16 (~1.3 km x 1.3 km). Never degrade zoom 16 -> zoom 15
-  // (at zoom 15, town-center badges become cluttered and free coordinates lose street-level precision).
-  const markerNearEdge =
-    Array.isArray(ground?.o45Markers) &&
-    ground.o45Markers.some((m) => {
-      const x = Number(m?.x);
-      const y = Number(m?.y);
-      return Number.isFinite(x) && Number.isFinite(y) && (x < 55 || x > 945 || y < 55 || y > 945);
-    });
-  const wantsWider = Boolean(ground?.needsWiderMap) || (ground?.mapMatches === true && markerNearEdge);
-  if (wantsWider && cfg.zoom >= 17) {
-    const widerCfg = { zoom: 16, spanTiles: 4, overpassRadius: 700 };
-    let retryLat = centerLat;
-    let retryLon = centerLon;
+  // Auto-widen across zoom levels (up to 2 steps):
+  // - On explicit needsWiderMap: true from Gemini, always widen down to zoom 13 (~11 km x 11 km) with proportional shift.
+  // - On initial mapMatches: false at zoom >= 15 (e.g. wide rural overview map vs. zoomed-in OSM crop), retry once at zoom 14.
+  // - On implicit markerNearEdge, only widen from zoom 17 -> 16 so town-center zoom 16 isn't degraded unnecessarily.
+  let curZoom = cfg.zoom;
+  let curLat = centerLat;
+  let curLon = centerLon;
+  for (let widenStep = 0; widenStep < 2; widenStep++) {
+    const markerNearEdge =
+      Array.isArray(ground?.o45Markers) &&
+      ground.o45Markers.some((m) => {
+        const x = Number(m?.x);
+        const y = Number(m?.y);
+        return Number.isFinite(x) && Number.isFinite(y) && (x < 55 || x > 945 || y < 55 || y > 945);
+      });
+    const explicitWider = Boolean(ground?.needsWiderMap);
+    const mismatchRetry = ground?.mapMatches === false && curZoom >= 15 && widenStep === 0;
+    const wantsWider = explicitWider
+      ? curZoom > 13
+      : mismatchRetry || (ground?.mapMatches === true && markerNearEdge && curZoom >= 17);
+    if (!wantsWider) break;
+
+    const nextZoom = mismatchRetry
+      ? 14
+      : curZoom >= 17
+        ? 16
+        : curZoom === 16
+          ? 14
+          : curZoom === 15
+            ? 14
+            : 13;
+    const widerCfg = {
+      zoom: nextZoom,
+      spanTiles: 4,
+      overpassRadius: nextZoom >= 16 ? 700 : 0,
+    };
     const shiftVec = compassToVec(ground?.shiftDirection);
     if (shiftVec) {
-      const shiftM = 220;
-      retryLat += (shiftVec[1] * shiftM) / 111320;
-      retryLon += (shiftVec[0] * shiftM) / (111320 * Math.cos((centerLat * Math.PI) / 180));
+      const shiftByZoom = { 17: 220, 16: 700, 15: 1400, 14: 2600 };
+      const shiftM = shiftByZoom[curZoom] || 800;
+      curLat += (shiftVec[1] * shiftM) / 111320;
+      curLon += (shiftVec[0] * shiftM) / (111320 * Math.cos((curLat * Math.PI) / 180));
     }
-    if (onProgress) onProgress('🗺️ Udvider OpenStreetMap-kortet for at få hele spærringen med...');
-    const widerGrid = await buildOsmGridReference(retryLat, retryLon, widerCfg, preferredStreets);
-    if (widerGrid) {
-      const widerGround = await callGeminiVisualGround(localKey, widerGrid, info, onProgress);
-      if (widerGround && widerGround.mapMatches === true && Array.isArray(widerGround.closedSegments) && widerGround.closedSegments.length) {
-        osmGrid = widerGrid;
-        ground = widerGround;
-      }
+    if (onProgress) onProgress(`🗺️ Udvider OpenStreetMap-kortet (zoom ${nextZoom}) for at få hele spærringen med...`);
+    const widerGrid = await buildOsmGridReference(curLat, curLon, widerCfg, preferredStreets);
+    if (!widerGrid) break;
+    const widerGround = await callGeminiVisualGround(localKey, widerGrid, info, onProgress, tier, fallbackKey);
+    if (widerGround?._usage) pass2Usages.push(widerGround._usage);
+    if (
+      widerGround &&
+      widerGround.mapMatches === true &&
+      Array.isArray(widerGround.closedSegments) &&
+      widerGround.closedSegments.length
+    ) {
+      osmGrid = widerGrid;
+      ground = widerGround;
+      curZoom = nextZoom;
+    } else {
+      break;
     }
   }
 
-  if (!ground || ground.mapMatches !== true || !Array.isArray(ground.closedSegments) || !ground.closedSegments.length) {
-    return null;
+  const usedModel = ground?._model || '';
+  const fellBack = Boolean(ground?._fellBack);
+  const usedFallbackKey = Boolean(ground?._usedFallbackKey);
+
+  if (!ground || ground.mapMatches !== true) {
+    return { ok: false, reason: 'kortudsnittet matchede ikke skilteplanen sikkert', model: usedModel, fellBack, usedFallbackKey, usages: pass2Usages };
+  }
+  if (!Array.isArray(ground.closedSegments) || !ground.closedSegments.length) {
+    return { ok: false, reason: 'ingen spærrede strækninger genkendt på OSM-kortet', model: usedModel, fellBack, usedFallbackKey, usages: pass2Usages };
   }
 
   // Detect internal/shared junction nodes referenced by 2+ closed segments so we never carve artificial 14 m gaps into them
   const segList = ground.closedSegments.slice(0, 10);
   const nodeRefCounts = new Map();
   for (const seg of segList) {
-    for (const id of [seg?.startNode, seg?.endNode]) {
-      if (id != null && Number.isFinite(Number(id))) {
-        const num = Number(id);
+    for (const rawId of [seg?.startNode, seg?.endNode]) {
+      const num = parseNodeId(rawId);
+      if (num != null) {
         nodeRefCounts.set(num, (nodeRefCounts.get(num) || 0) + 1);
       }
     }
@@ -3313,13 +4450,93 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
     const snapped = await buildPreciseSegmentFromGround(seg, osmGrid, ground.o45Markers, sharedNodeIds);
     if (snapped && snapped.length >= 2) {
       const segLen = polyLengthM(snapped, snapped[0][0]);
-      if (segLen >= 8 && segLen <= 4500) {
+      if (segLen >= 5 && segLen <= 12000) {
         validSegments.push({ pts: snapped, len: segLen, road: String(seg.road || seg.roadName || '').trim() });
       }
     }
   }
 
-  if (!validSegments.length) return null;
+  // Fallback: if closedSegments couldn't snap, build road-snapped segments directly from verified o45Markers
+  const markerPts = (Array.isArray(ground.o45Markers) ? ground.o45Markers : [])
+    .map((m) => {
+      const x = Number(m?.x);
+      const y = Number(m?.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1000 || y < 0 || y > 1000) return null;
+      return {
+        ...gridXYToLatLon(Math.max(2, Math.min(998, x)), Math.max(2, Math.min(998, y)), osmGrid.meta),
+        label: String(m?.label || '').trim(),
+      };
+    })
+    .filter(Boolean);
+
+  if (!validSegments.length && markerPts.length >= 2) {
+    if (markerPts.length === 2) {
+      const snapped = await snapPass2Segment(markerPts, osmGrid.ways, info?.closedStreet || '');
+      if (snapped && snapped.length >= 2) {
+        const len = polyLengthM(snapped, snapped[0][0]);
+        if (len >= 5 && len <= 12000) {
+          validSegments.push({ pts: snapped, len, road: info?.closedStreet || '' });
+        }
+      }
+    } else {
+      // Measure total marker span to distinguish tight T-junction clusters (<=250 m) from long highway corridors (>250 m)
+      let maxPairDist = 0;
+      let farA = markerPts[0];
+      let farB = markerPts[1];
+      for (let i = 0; i < markerPts.length; i++) {
+        for (let j = i + 1; j < markerPts.length; j++) {
+          const d = distMeters(markerPts[i], markerPts[j]);
+          if (d > maxPairDist) {
+            maxPairDist = d;
+            farA = markerPts[i];
+            farB = markerPts[j];
+          }
+        }
+      }
+      if (maxPairDist <= 250) {
+        // Tight intersection cluster (e.g. T-junction): connect each barrier into the junction hub
+        const meanLat = markerPts.reduce((s, p) => s + p.lat, 0) / markerPts.length;
+        const meanLon = markerPts.reduce((s, p) => s + p.lon, 0) / markerPts.length;
+        const centroid = { lat: meanLat, lon: meanLon };
+        const nearestJunc = (osmGrid.junctions || [])
+          .map((j) => ({ j, d: distMeters(centroid, j) }))
+          .sort((a, b) => a.d - b.d)[0];
+        const hub = nearestJunc && nearestJunc.d <= 45 ? nearestJunc.j : centroid;
+        for (const mp of markerPts) {
+          const dHub = distMeters(mp, hub);
+          if (dHub < 4 || dHub > 250) continue;
+          const snapped = await snapPass2Segment([mp, hub], osmGrid.ways, mp.label || info?.closedStreet || '');
+          if (snapped && snapped.length >= 2) {
+            const len = polyLengthM(snapped, snapped[0][0]);
+            if (len >= 4 && len <= 400) {
+              validSegments.push({ pts: snapped, len, road: mp.label || info?.closedStreet || '' });
+            }
+          }
+        }
+      } else {
+        // Long road/highway corridor: order markers end-to-end and snap the corridor along the road
+        const ordered = orderPointsEndToEnd(markerPts);
+        const snapped = await snapPass2Segment(ordered, osmGrid.ways, info?.closedStreet || '');
+        if (snapped && snapped.length >= 2) {
+          const len = polyLengthM(snapped, snapped[0][0]);
+          if (len >= 5 && len <= 12000) {
+            validSegments.push({ pts: snapped, len, road: info?.closedStreet || '' });
+          }
+        }
+      }
+    }
+  }
+
+  if (!validSegments.length) {
+    return {
+      ok: false,
+      reason: `kunne ikke snappe segmenter til vejnettet (0/${segList.length} segmenter, ${markerPts.length} O45-punkter)`,
+      model: usedModel,
+      fellBack,
+      usedFallbackKey,
+      usages: pass2Usages,
+    };
+  }
   validSegments = healClosureSegments(validSegments, osmGrid.ways);
   validSegments.sort((a, b) => b.len - a.len);
 
@@ -3344,18 +4561,139 @@ async function refineClosureWithOsmVisualGround(localKey, info, onProgress) {
   if (roadNames.length) info.closedStreet = roadNames.join(' + ');
 
   const markerCount = Array.isArray(ground.o45Markers) ? ground.o45Markers.length : 0;
-  return validSegments.length > 1
-    ? `OSM-kortmatch (${validSegments.length} spærrede strækninger${markerCount ? `, ${markerCount} O45-skilte` : ''})`
-    : `OSM-kortmatch (verificeret direkte på kort${markerCount ? `, ${markerCount} O45-skilte` : ''})`;
+  const label =
+    validSegments.length > 1
+      ? `OSM-kortmatch (${validSegments.length} spærrede strækninger${markerCount ? `, ${markerCount} O45-skilte` : ''})`
+      : `OSM-kortmatch (verificeret direkte på kort${markerCount ? `, ${markerCount} O45-skilte` : ''})`;
+  return {
+    ok: true,
+    label,
+    model: usedModel,
+    fellBack,
+    usedFallbackKey,
+    usages: pass2Usages,
+    notes: String(ground.notes || '').trim(),
+    o45Markers: Array.isArray(ground.o45Markers) ? ground.o45Markers : [],
+  };
 }
 
 // Drag & drop events
 const dropzone = $('dropzone');
 dropzone.addEventListener('click', (e) => {
-  if (e.target.closest('button')) return;
+  if (e.target.closest('button, a, #preview-thumb-wrap, #plan-thumbs-strip')) return;
   $('file-input').click();
 });
-$('file-input').addEventListener('change', (e) => handleFile(e.target.files[0]));
+$('btn-add-plan')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  $('file-input').click();
+});
+$('btn-open-tab')?.addEventListener('click', openUploadedInNewTab);
+$('btn-open-tab-split')?.addEventListener('click', openUploadedInNewTab);
+$('btn-split-prev')?.addEventListener('click', () => selectActivePlan(state.activePlanIdx - 1));
+$('btn-split-next')?.addEventListener('click', () => selectActivePlan(state.activePlanIdx + 1));
+$('btn-split-compare')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setSplitCompare(!state.isSplitCompare);
+});
+$('preview-thumb-wrap')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setSplitCompare(!state.isSplitCompare);
+});
+$('btn-close-split')?.addEventListener('click', () => setSplitCompare(false));
+$('btn-plan-zoom-in')?.addEventListener('click', () => {
+  planZoom = Math.min(MAX_PLAN_ZOOM, planZoom * 1.35);
+  applyPlanCompareTransform();
+});
+$('btn-plan-zoom-out')?.addEventListener('click', () => {
+  planZoom = Math.max(0.5, planZoom / 1.35);
+  applyPlanCompareTransform();
+});
+$('btn-plan-zoom-reset')?.addEventListener('click', resetPlanCompareView);
+
+const planStage = $('plan-compare-stage');
+if (planStage) {
+  planStage.addEventListener(
+    'wheel',
+    (e) => {
+      if (!state.isSplitCompare) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+      const prevZoom = planZoom;
+      planZoom = Math.max(0.5, Math.min(MAX_PLAN_ZOOM, planZoom * factor));
+      const rect = planStage.getBoundingClientRect();
+      const cx = e.clientX - (rect.left + rect.width / 2);
+      const cy = e.clientY - (rect.top + rect.height / 2);
+      const ratio = planZoom / prevZoom;
+      planPanX = cx - (cx - planPanX) * ratio;
+      planPanY = cy - (cy - planPanY) * ratio;
+      applyPlanCompareTransform();
+    },
+    { passive: false }
+  );
+  planStage.addEventListener('pointerdown', (e) => {
+    planDragStart = { x: e.clientX - planPanX, y: e.clientY - planPanY };
+    planStage.classList.add('is-dragging');
+    planStage.setPointerCapture(e.pointerId);
+  });
+  planStage.addEventListener('pointermove', (e) => {
+    if (!planDragStart) return;
+    planPanX = e.clientX - planDragStart.x;
+    planPanY = e.clientY - planDragStart.y;
+    applyPlanCompareTransform();
+  });
+  planStage.addEventListener('pointerup', () => {
+    planDragStart = null;
+    planStage.classList.remove('is-dragging');
+    schedulePlanHiresRender(60);
+  });
+  planStage.addEventListener('pointercancel', () => {
+    planDragStart = null;
+    planStage.classList.remove('is-dragging');
+    schedulePlanHiresRender(60);
+  });
+  planStage.addEventListener('dblclick', () => {
+    if (Math.abs(planZoom - 1) < 0.15) {
+      planZoom = 3;
+    } else {
+      planZoom = 1;
+      planPanX = 0;
+      planPanY = 0;
+    }
+    applyPlanCompareTransform();
+  });
+}
+
+window.addEventListener('resize', () => {
+  if (state.isSplitCompare) {
+    clearPlanHiresOverlay();
+    schedulePlanHiresRender(180);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (state.isSplitCompare && !$('crop-dialog')?.open && !$('settings-dialog')?.open) {
+    if (e.key === 'Escape') {
+      setSplitCompare(false);
+    } else if (
+      state.plans.length > 1 &&
+      !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '')
+    ) {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        selectActivePlan(state.activePlanIdx - 1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        selectActivePlan(state.activePlanIdx + 1);
+      }
+    }
+  }
+});
+window.addEventListener('beforeunload', () => revokeAllPlanObjectUrls());
+$('file-input').addEventListener('change', (e) => {
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (files.length) addPlanFiles(files);
+});
 dropzone.addEventListener('dragover', (e) => {
   e.preventDefault();
   dropzone.classList.add('dragover');
@@ -3364,7 +4702,8 @@ dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover
 dropzone.addEventListener('drop', (e) => {
   e.preventDefault();
   dropzone.classList.remove('dragover');
-  handleFile(e.dataTransfer.files[0]);
+  const files = Array.from(e.dataTransfer.files || []);
+  if (files.length) addPlanFiles(files);
 });
 
 function extractClipboardPlanFile(clipboardData) {
@@ -3406,25 +4745,7 @@ document.addEventListener('paste', (e) => {
 });
 $('btn-clear-file').addEventListener('click', (e) => {
   e.stopPropagation();
-  $('file-input').value = '';
-  $('dropzone-preview').classList.add('hidden');
-  $('dropzone-empty').classList.remove('hidden');
-  $('ai-box').classList.add('hidden');
-  $('ai-action-row').classList.add('hidden');
-  $('crop-preview-box').classList.add('hidden');
-  state.imageBase64 = null;
-  state.fileName = '';
-  state.previewDataUrl = null;
-  state.pdfPage = null;
-  state.cropBase64 = null;
-  state.cropMime = null;
-  state.autoCropBase64 = null;
-  state.autoCropMime = null;
-  state.pdfCoords = null;
-  state.closurePts = [];
-  state.extraClosureSegments = [];
-  state.detourPts = [];
-  redrawUserLines();
+  clearAllPlans();
 });
 
 // High-res Zoom/Crop modal for accurate sign & arrow reading
@@ -3555,256 +4876,7 @@ $('btn-apply-crop').addEventListener('click', async () => {
   }
 });
 
-// Direct browser HAFAS fallback (for GitHub Pages)
-async function callHafasDirect(svcReqL) {
-  const resp = await fetch('https://www.rejseplan.dk/gate', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      id: `vejarb_${Date.now().toString(36)}`,
-      ver: '1.96',
-      lang: 'da',
-      auth: { type: 'AID', aid: 'nextgen' },
-      client: { id: 'HAFAS', type: 'WEB', name: 'Rejseplan', l: 'vs_webapp' },
-      svcReqL,
-    }),
-  });
-  if (!resp.ok) throw new Error(`Rejseplanen HTTP ${resp.status}`);
-  return resp.json();
-}
-
-function decodePoly(str) {
-  let index = 0, lat = 0, lng = 0;
-  const coords = [];
-  while (index < str.length) {
-    let b, shift = 0, result = 0;
-    do { b = str.charCodeAt(index++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
-    lat += result & 1 ? ~(result >> 1) : result >> 1;
-    shift = 0; result = 0;
-    do { b = str.charCodeAt(index++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
-    lng += result & 1 ? ~(result >> 1) : result >> 1;
-    coords.push([lat / 1e5, lng / 1e5]);
-  }
-  return coords;
-}
-
-function toMetersXY(lat, lon, refLat) {
-  const ky = 111320;
-  const kx = 111320 * Math.cos((refLat * Math.PI) / 180);
-  return [lon * kx, lat * ky];
-}
-
-function distPointToSegM(p, a, b, refLat) {
-  const [px, py] = toMetersXY(p[0], p[1], refLat);
-  const [ax, ay] = toMetersXY(a[0], a[1], refLat);
-  const [bx, by] = toMetersXY(b[0], b[1], refLat);
-  const dx = bx - ax;
-  const dy = by - ay;
-  const len2 = dx * dx + dy * dy;
-  if (len2 === 0) return Math.hypot(px - ax, py - ay);
-  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
-  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
-}
-
-function segsIntersect(a, b, c, d, refLat) {
-  const [ax, ay] = toMetersXY(a[0], a[1], refLat);
-  const [bx, by] = toMetersXY(b[0], b[1], refLat);
-  const [cx, cy] = toMetersXY(c[0], c[1], refLat);
-  const [dx, dy] = toMetersXY(d[0], d[1], refLat);
-  const ccw = (p1x, p1y, p2x, p2y, p3x, p3y) =>
-    (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
-  return (
-    ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
-    ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy)
-  );
-}
-
-function minDistToTarget(polyA, targetPts, refLat) {
-  const polyB = targetPts.length ? targetPts : [[state.lat, state.lon]];
-  if (!polyA.length || !polyB.length) return Infinity;
-  let minD = Infinity;
-  for (let i = 0; i < polyA.length; i++) {
-    for (let j = 0; j < polyB.length - 1; j++) {
-      const d = distPointToSegM(polyA[i], polyB[j], polyB[j + 1], refLat);
-      if (d < minD) minD = d;
-    }
-    if (polyB.length === 1) {
-      const [px, py] = toMetersXY(polyA[i][0], polyA[i][1], refLat);
-      const [qx, qy] = toMetersXY(polyB[0][0], polyB[0][1], refLat);
-      const d = Math.hypot(px - qx, py - qy);
-      if (d < minD) minD = d;
-    }
-  }
-  for (let j = 0; j < polyB.length; j++) {
-    for (let i = 0; i < polyA.length - 1; i++) {
-      const d = distPointToSegM(polyB[j], polyA[i], polyA[i + 1], refLat);
-      if (d < minD) minD = d;
-    }
-  }
-  for (let i = 0; i < polyA.length - 1; i++) {
-    for (let j = 0; j < polyB.length - 1; j++) {
-      if (segsIntersect(polyA[i], polyA[i + 1], polyB[j], polyB[j + 1], refLat)) {
-        return 0;
-      }
-    }
-  }
-  return Math.round(minD);
-}
-
-function isSparsePoly(poly, refLat) {
-  if (poly.length < 2) return false;
-  let totalM = 0;
-  for (let i = 0; i < poly.length - 1; i++) {
-    const [ax, ay] = toMetersXY(poly[i][0], poly[i][1], refLat);
-    const [bx, by] = toMetersXY(poly[i + 1][0], poly[i + 1][1], refLat);
-    totalM += Math.hypot(bx - ax, by - ay);
-  }
-  return totalM / (poly.length - 1) > 250;
-}
-
-async function snapPolyToRoads(poly) {
-  if (poly.length < 2) return poly;
-  const dedup = poly.filter((p, idx) => idx === 0 || Math.hypot(p[0] - poly[idx - 1][0], p[1] - poly[idx - 1][1]) > 0.0001);
-  if (dedup.length < 2) return poly;
-  const step = Math.max(1, Math.ceil(dedup.length / 25));
-  const sampled = dedup.filter((_, i) => i % step === 0 || i === dedup.length - 1);
-  const coordsStr = sampled.map(([lt, ln]) => `${ln.toFixed(6)},${lt.toFixed(6)}`).join(';');
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
-    const res = await fetch(
-      `https://router.project-osrm.org/route/v1/driving/${coordsStr}?overview=full&geometries=geojson`,
-      { signal: controller.signal }
-    );
-    clearTimeout(timer);
-    if (!res.ok) return poly;
-    const data = await res.json();
-    const coords = data.routes?.[0]?.geometry?.coordinates;
-    if (Array.isArray(coords) && coords.length > poly.length) {
-      return coords.map(([ln, lt]) => [lt, ln]);
-    }
-  } catch {}
-  return poly;
-}
-
-function getDefaultCheckDates() {
-  const now = new Date();
-  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  if ((base.getMonth() === 11 && base.getDate() >= 19) || base.getMonth() === 6) {
-    base.setFullYear(base.getMonth() === 11 ? base.getFullYear() + 1 : base.getFullYear());
-    base.setMonth(base.getMonth() === 11 ? 0 : 7);
-    base.setDate(11);
-  }
-  const diffToMon = (1 - base.getDay() + 7) % 7 || 7;
-  base.setDate(base.getDate() + diffToMon);
-  const fmt = (d) =>
-    `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-  const days = [];
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(base);
-    d.setDate(base.getDate() + i);
-    days.push(fmt(d));
-  }
-  return days;
-}
-
-async function callHafasBatched(reqs, batchSize = 30) {
-  const allRes = [];
-  for (let i = 0; i < reqs.length; i += batchSize) {
-    const chunk = reqs.slice(i, i + batchSize);
-    const data = await callHafasDirect(chunk);
-    allRes.push(...(data.svcResL || []));
-  }
-  return allRes;
-}
-
-async function checkRoutesDirect({ lat, lon, radius, closedSegment, extraClosedSegments = [], detourSegments }) {
-  const locData = await callHafasDirect([
-    {
-      meth: 'LocGeoPos',
-      req: { ring: { cCrd: { x: Math.round(lon * 1e6), y: Math.round(lat * 1e6) }, maxDist: radius }, getStops: true, getPOIs: false, maxLoc: 25 },
-      id: '0',
-    },
-  ]);
-  const stops = (locData.svcResL?.[0]?.res?.locL || [])
-    .filter((s) => s && s.extId)
-    .map((s) => ({ name: s.name, extId: s.extId, lat: s.crd.y / 1e6, lon: s.crd.x / 1e6, dist: s.dist }));
-  if (!stops.length) return { stops: [], routes: [] };
-
-  const dates = getDefaultCheckDates();
-  const targetStops = stops.slice(0, 12);
-  const stbReqs = [];
-  for (const d of dates) {
-    for (const s of targetStops) {
-      stbReqs.push({ meth: 'StationBoard', req: { stbLoc: { extId: s.extId }, type: 'DEP', date: d, time: '053000', dur: 1140, maxJny: 100 }, id: `${d}_${s.extId}` });
-    }
-  }
-  const stbResL = await callHafasBatched(stbReqs);
-  const routeMap = new Map();
-  stbResL.forEach((res, idx) => {
-    const [, stopExtId] = stbReqs[idx].id.split('_');
-    const stopObj = targetStops.find((s) => s.extId === stopExtId);
-    const prods = res.res?.common?.prodL || [];
-    for (const j of res.res?.jnyL || []) {
-      const p = prods[j.prodX] || {};
-      const key = `${(p.name || 'Ukendt').trim()}|||${(j.dirTxt || '').trim()}`;
-      if (!routeMap.has(key)) {
-        routeMap.set(key, { lineName: (p.name || 'Ukendt').trim(), dirTxt: (j.dirTxt || '').trim(), sampleJid: j.jid, departures: new Map() });
-      }
-      if (stopObj && j.stbStop?.dTimeS) {
-        const entry = routeMap.get(key);
-        if (!entry.departures.has(stopObj.name)) entry.departures.set(stopObj.name, new Set());
-        const t = j.stbStop.dTimeS;
-        entry.departures.get(stopObj.name).add(`${t.slice(0, 2)}:${t.slice(2, 4)}`);
-      }
-    }
-  });
-  const entries = [...routeMap.values()];
-  const jnyData = entries.length
-    ? await callHafasDirect(entries.map((r, i) => ({ meth: 'JourneyDetails', req: { jid: r.sampleJid, getPolyline: true }, id: String(i) })))
-    : { svcResL: [] };
-
-  const allClosurePolys = [
-    ...(closedSegment.length >= 2 ? [closedSegment] : []),
-    ...(Array.isArray(extraClosedSegments) ? extraClosedSegments.filter((s) => Array.isArray(s) && s.length >= 2) : []),
-  ];
-  const hasClosureLine = allClosurePolys.length > 0;
-  const preparedClosures = hasClosureLine
-    ? allClosurePolys.map((seg) => {
-        const len = polyLengthM(seg, lat);
-        const inset = len >= 35 ? 10 : len >= 30 ? 6 : 0;
-        const core = inset > 0 ? trimPolyEnd(trimPolyEnd(seg, inset, false, lat), inset, true, lat) : seg;
-        return { full: seg, core };
-      })
-    : [{ full: closedSegment, core: closedSegment }];
-
-  const routes = await Promise.all(
-    (jnyData.svcResL || []).map(async (res, i) => {
-      const r = entries[i];
-      const locs = res.res?.common?.locL || [];
-      const enc = res.res?.common?.polyL?.[0]?.crdEncYX;
-      const fullPoly = enc ? decodePoly(enc) : [];
-      const nearPoly = fullPoly.filter(([lt, ln]) => Math.hypot(...toMetersXY(lt - lat, ln - lon, lat)) < 6000);
-      const snappedNear = isSparsePoly(nearPoly, lat) ? await snapPolyToRoads(nearPoly) : nearPoly;
-      const localPoly = snappedNear.filter(([lt, ln]) => Math.hypot(...toMetersXY(lt - lat, ln - lon, lat)) < 4200);
-      const polyForCheck = snappedNear.length ? snappedNear : fullPoly;
-      const minDistClosure = Math.min(...preparedClosures.map((c) => minDistToTarget(polyForCheck, c.full, lat)));
-      const minDistCore = Math.min(...preparedClosures.map((c) => minDistToTarget(polyForCheck, c.core, lat)));
-      const minDistDetour = detourSegments.length ? minDistToTarget(polyForCheck, detourSegments[0], lat) : null;
-      const isDirect = hasClosureLine ? minDistCore <= 18 : minDistClosure <= 25;
-      const impact = isDirect ? 'direct' : minDistClosure <= 220 || (minDistDetour !== null && minDistDetour <= 45) ? 'indirect' : 'unaffected';
-      const stopNames = (res.res?.journey?.stopL || []).map((s) => locs[s.locX]?.name).filter(Boolean);
-      const depObj = {};
-      for (const [k, v] of r.departures) depObj[k] = [...v].sort();
-      return { lineName: r.lineName, dirTxt: r.dirTxt, impact, minDistClosure, minDistDetour, contextStops: stopNames.slice(0, 8), departures: depObj, localPoly };
-    })
-  );
-  const order = { direct: 0, indirect: 1, unaffected: 2 };
-  routes.sort((a, b) => order[a.impact] - order[b.impact] || a.minDistClosure - b.minDistClosure);
-  return { stops, routes };
-}
-
-// Run check
+// Run check (uses shared-routes.js directly on GitHub Pages or via local server.js)
 $('btn-check').addEventListener('click', async () => {
   setDrawMode(null);
   const btn = $('btn-check');
@@ -3813,14 +4885,23 @@ $('btn-check').addEventListener('click', async () => {
   btn.disabled = true;
   btn.classList.add('is-loading');
   btn.textContent = 'Tjekker busruter mod Rejseplanen...';
-  setStatus('Henter stoppesteder, skoledags-afgange og rutegeometri fra Rejseplanen...');
+  setStatus('Henter stoppesteder, rutevarianter (inkl. skolebusser) og geometri fra Rejseplanen...');
   statusEl.classList.add('is-loading');
 
   try {
+    const baseRadius = Number($('radius-select')?.value) || 2500;
+    let halfSpanM = 0;
+    for (const seg of getAllClosureSegments()) {
+      for (const pt of seg) {
+        const d = distMeters({ lat: state.lat, lon: state.lon }, { lat: pt[0], lon: pt[1] });
+        if (d > halfSpanM) halfSpanM = d;
+      }
+    }
+    const effectiveRadius = Math.min(7000, Math.max(baseRadius, Math.ceil(halfSpanM + 800)));
     const payload = {
       lat: state.lat,
       lon: state.lon,
-      radius: Number($('radius-select')?.value) || 2500,
+      radius: effectiveRadius,
       closedSegment: state.closurePts,
       extraClosedSegments: state.extraClosureSegments,
       detourSegments: state.detourPts.length ? [state.detourPts] : [],
@@ -3836,19 +4917,20 @@ $('btn-check').addEventListener('click', async () => {
       data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'Fejl ved rutetjek');
     } else {
-      data = await checkRoutesDirect(payload);
+      data = await checkRoutesShared(payload);
     }
 
     state.lastResult = data;
+    attachRoutesToSavedCorrection(data);
     renderResults(data);
-    setStatus(`Tjek fuldført: ${data.stops.length} stoppesteder og ${data.routes.length} ruter/retninger analyseret.`);
+    setStatus(`Tjek fuldført: ${data.stops.length} stoppesteder og ${data.routes.length} ruter/varianter analyseret.`);
   } catch (err) {
     setStatus(`Fejl: ${err.message}`, true);
   } finally {
-    btn.disabled = false;
     btn.classList.remove('is-loading');
     btn.textContent = origLabel;
     statusEl.classList.remove('is-loading');
+    updateClosureConfirmUI();
   }
 });
 
@@ -3866,18 +4948,22 @@ function renderResults(data) {
       weight: 2,
     })
       .addTo(layerStops)
-      .bindPopup(`<b>${s.name}</b><br/>Afstand: ${s.dist} m`);
+      .bindPopup(`<b>${escapeHtml(s.name)}</b><br/>Afstand: ${escapeHtml(s.dist)} m`);
   });
 
   const colors = { direct: '#9333ea', indirect: '#d97706', unaffected: '#15803d' };
   const labels = { direct: 'Direkte berørt', indirect: 'Indirekte / nærhed', unaffected: 'Ikke berørt' };
+  const formatRoutePopup = (r) => {
+    const varTxt = r.variantLabel ? ` (${escapeHtml(r.variantLabel)})` : '';
+    return `<b>${escapeHtml(r.lineName)}</b> → ${escapeHtml(r.dirTxt)}${varTxt}<br/>Status: ${escapeHtml(labels[r.impact])} (${escapeHtml(r.minDistClosure)} m)`;
+  };
 
   const routeLayers = [];
   const quickChips = [];
   const routeItems = new Map();
   let selectedRoute = null;
 
-  function applyRouteHighlight(targetRoute, fitMap = true) {
+  function applyRouteHighlight(targetRoute) {
     layerRouteHighlight.clearLayers();
     if (selectedRoute === targetRoute) {
       selectedRoute = null;
@@ -3920,11 +5006,8 @@ function renderResults(data) {
           opacity: 1,
         })
           .addTo(layerRouteHighlight)
-          .bindPopup(
-            `<b>${entry.route.lineName}</b> → ${entry.route.dirTxt}<br/>Status: ${labels[entry.route.impact]} (${entry.route.minDistClosure} m)`,
-            { autoPan: false }
-          );
-        topPoly.on('click', () => applyRouteHighlight(entry.route, false));
+          .bindPopup(formatRoutePopup(entry.route), { autoPan: false });
+        topPoly.on('click', () => applyRouteHighlight(entry.route));
         const viewCenter = map.getCenter();
         let popupLatLng = entry.route.localPoly[0];
         let bestD = Infinity;
@@ -3951,8 +5034,8 @@ function renderResults(data) {
         opacity: r.impact === 'unaffected' ? 0.45 : 0.85,
       })
         .addTo(layerRoutes)
-        .bindPopup(`<b>${r.lineName}</b> → ${r.dirTxt}<br/>Status: ${labels[r.impact]} (${r.minDistClosure} m)`);
-      poly.on('click', () => applyRouteHighlight(r, false));
+        .bindPopup(formatRoutePopup(r));
+      poly.on('click', () => applyRouteHighlight(r));
       routeLayers.push({ route: r, poly, item: null });
     }
   });
@@ -4011,7 +5094,7 @@ function renderResults(data) {
           const targetRoute = matchingRoutes[0];
           const layerMatch = routeLayers.find((x) => x.route === targetRoute);
           if (layerMatch) {
-            applyRouteHighlight(targetRoute, false);
+            applyRouteHighlight(targetRoute);
           }
         });
         quickChips.push({ chip, impact: key, lineName });
@@ -4034,22 +5117,28 @@ function renderResults(data) {
     const item = document.createElement('div');
     item.className = `route-item ${r.impact}`;
     const depsHtml = Object.entries(r.departures || {})
-      .map(([stop, times]) => `<div><b>${stop}:</b> ${times.slice(0, 10).join(', ')}${times.length > 10 ? ' …' : ''}</div>`)
+      .map(
+        ([stop, times]) =>
+          `<div><b>${escapeHtml(stop)}:</b> ${escapeHtml(times.slice(0, 10).join(', '))}${times.length > 10 ? ' …' : ''}</div>`
+      )
       .join('');
+    const variantBadge = r.variantLabel
+      ? `<span class="route-variant-tag">${escapeHtml(r.variantLabel)}</span>`
+      : '';
 
     item.innerHTML = `
       <div class="route-top">
-        <span class="route-name">${r.lineName} → ${r.dirTxt}</span>
-        <span class="badge ${r.impact}">${labels[r.impact]} (${r.minDistClosure} m)</span>
+        <span class="route-name">${escapeHtml(r.lineName)} → ${escapeHtml(r.dirTxt)}${variantBadge}</span>
+        <span class="badge ${escapeHtml(r.impact)}">${escapeHtml(labels[r.impact])} (${escapeHtml(r.minDistClosure)} m)</span>
       </div>
-      <div class="route-stops">${r.contextStops.join(' → ')}</div>
+      <div class="route-stops">${escapeHtml((r.contextStops || []).join(' → '))}</div>
       ${depsHtml ? `<div class="route-deps">${depsHtml}</div>` : ''}
     `;
     routeItems.set(r, item);
     const match = routeLayers.find((x) => x.route === r);
     if (match) match.item = item;
     item.addEventListener('click', () => {
-      if (match) applyRouteHighlight(r, true);
+      if (match) applyRouteHighlight(r);
     });
     list.appendChild(item);
   });
@@ -4071,9 +5160,10 @@ $('btn-copy-report').addEventListener('click', async () => {
     state.aiInfo?.closedDescription ? `Spærring: ${state.aiInfo.closedDescription}` : '',
     extraInfo ? `Yderligere info: ${extraInfo}` : '',
     '',
-    ...state.lastResult.routes.map(
-      (r) => `- [${labels[r.impact]}] ${r.lineName} → ${r.dirTxt} (afstand: ${r.minDistClosure} m)`
-    ),
+    ...state.lastResult.routes.map((r) => {
+      const varTxt = r.variantLabel ? ` [${r.variantLabel}]` : '';
+      return `- [${labels[r.impact]}] ${r.lineName} → ${r.dirTxt}${varTxt} (afstand: ${r.minDistClosure} m)`;
+    }),
   ].filter((x) => x !== null);
   await navigator.clipboard.writeText(lines.join('\n'));
   setStatus('Rapport kopieret til udklipsholder.');
@@ -4122,13 +5212,38 @@ window.addEventListener('storage', (e) => {
 // Settings modal
 $('btn-settings').addEventListener('click', () => {
   $('gemini-key-input').value = localStorage.getItem(GEMINI_KEY_STORAGE) || '';
+  const fbInput = $('gemini-fallback-key-input');
+  if (fbInput) fbInput.value = localStorage.getItem(GEMINI_FALLBACK_KEY_STORAGE) || '';
+  const modeSel = $('ai-mode-select');
+  if (modeSel) modeSel.value = getAiMode();
+  renderCorrectionsList();
   $('settings-dialog').showModal();
+});
+$('btn-export-corrections')?.addEventListener('click', exportSavedCorrections);
+$('btn-clear-corrections')?.addEventListener('click', () => {
+  const list = loadSavedCorrections();
+  if (!list.length) return;
+  if (!window.confirm(`Slet alle ${list.length} gemte AI-rettelser fra denne browser?`)) return;
+  saveSavedCorrections([]);
+  state.aiCorrectionSavedId = null;
+  state.aiCorrectionSavedDirty = false;
+  updateCorrectionSaveUI();
+  renderCorrectionsList();
 });
 $('btn-save-settings').addEventListener('click', () => {
   const val = $('gemini-key-input').value.trim();
   if (val) localStorage.setItem(GEMINI_KEY_STORAGE, val);
   else localStorage.removeItem(GEMINI_KEY_STORAGE);
-  if (state.imageBase64 && (val || state.hasServerGeminiKey)) {
+  const fbVal = ($('gemini-fallback-key-input')?.value || '').trim();
+  if (fbVal) localStorage.setItem(GEMINI_FALLBACK_KEY_STORAGE, fbVal);
+  else localStorage.removeItem(GEMINI_FALLBACK_KEY_STORAGE);
+  const modeSel = $('ai-mode-select');
+  if (modeSel && ['pro', 'balanced', 'flash'].includes(modeSel.value)) {
+    try {
+      localStorage.setItem(AI_MODE_STORAGE, modeSel.value);
+    } catch {}
+  }
+  if (state.imageBase64 && (val || fbVal || state.hasServerGeminiKey)) {
     $('ai-action-row').classList.remove('hidden');
   } else {
     $('ai-action-row').classList.add('hidden');

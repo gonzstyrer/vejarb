@@ -1,0 +1,73 @@
+{
+  "description": "Kendte testcases for vejarb2. Tilføj løbende egne skilteplaner med forventede koordinater, berørte og ikke-berørte buslinjer.",
+  "cases": [
+    {
+      "id": "lendum-hovedgade",
+      "name": "Lendum — Tårsvej / Skærumvej + Søndergade-stik",
+      "center": [57.4098, 10.2995],
+      "closedSegment": [
+        [57.409273, 10.296838],
+        [57.410044, 10.299277],
+        [57.410521, 10.300671],
+        [57.410968, 10.301924]
+      ],
+      "extraClosedSegments": [
+        [
+          [57.410044, 10.299277],
+          [57.409838, 10.29962]
+        ]
+      ],
+      "expectMinDirect": 2,
+      "expectDirectLines": ["Bus 87", "Bybus 1"],
+      "expectNotDirectLines": []
+    },
+    {
+      "id": "fasanvej-4-6",
+      "name": "Frederikshavn — Fasanvej 4-6 (øst for Barfredsvej)",
+      "center": [57.441471, 10.529186],
+      "closedSegment": [
+        [57.44149, 10.52898],
+        [57.44146, 10.52942]
+      ],
+      "extraClosedSegments": [],
+      "expectMaxDirect": 0,
+      "expectMinIndirect": 2,
+      "expectDirectLines": [],
+      "expectNotDirectLines": ["Bus 77", "Bybus 2"]
+    },
+    {
+      "id": "rimmensgade-20",
+      "name": "Frederikshavn — Rimmensgade 20 til før Rådhus Allé",
+      "center": [57.43848, 10.53120],
+      "closedSegment": [
+        [57.43850, 10.53061],
+        [57.43846, 10.53178]
+      ],
+      "extraClosedSegments": [],
+      "expectMinDirect": 3,
+      "expectDirectLines": ["Bus 77"],
+      "expectNotDirectLines": ["Bus 73"]
+    },
+    {
+      "id": "aabybro-by-night",
+      "name": "Aabybro — Østergade mellem Kattedamsvej og Aaby Søndre Gade",
+      "center": [57.1605, 9.7322],
+      "closedSegment": [
+        [57.162574, 9.729879],
+        [57.161889, 9.730488],
+        [57.161135, 9.731171],
+        [57.160141, 9.732069],
+        [57.15862, 9.73445]
+      ],
+      "extraClosedSegments": [
+        [
+          [57.161523, 9.729034],
+          [57.161889, 9.730488]
+        ]
+      ],
+      "expectMinDirect": 2,
+      "expectDirectLines": [],
+      "expectNotDirectLines": []
+    }
+  ]
+}

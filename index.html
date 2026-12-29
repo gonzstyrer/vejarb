@@ -27,7 +27,7 @@
       href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=20261228v" />
+    <link rel="stylesheet" href="styles.css?v=20261229p" />
   </head>
   <body>
     <header class="topbar">
@@ -62,7 +62,46 @@
       </div>
     </header>
 
-    <main class="layout">
+    <main id="main-layout" class="layout">
+      <!-- Split 50/50 Compare Bar & Plan Viewer (shown when comparing uploaded plan side-by-side with map) -->
+      <section id="split-compare-bar" class="split-compare-bar hidden" aria-label="Side-om-side sammenligning">
+        <div class="split-compare-title">
+          <span class="split-badge">½ / ½</span>
+          <strong id="split-filename">Skilteplan</strong>
+          <span class="muted split-hint">Scroll for zoom · Træk for at panorere · Dobbeltklik for 2× zoom</span>
+        </div>
+        <div class="split-compare-actions">
+          <div id="split-plan-pager" class="zoom-group hidden" role="group" aria-label="Skift mellem uploadede kort">
+            <button id="btn-split-prev" class="btn btn-small btn-secondary" type="button" title="Forrige kort (←)">‹</button>
+            <span id="split-plan-index" class="zoom-readout">1 / 1</span>
+            <button id="btn-split-next" class="btn btn-small btn-secondary" type="button" title="Næste kort (→)">›</button>
+          </div>
+          <div class="zoom-group" role="group" aria-label="Zoom i skilteplan">
+            <button id="btn-plan-zoom-out" class="btn btn-small btn-secondary" type="button" title="Zoom ud">−</button>
+            <span id="plan-zoom-readout" class="zoom-readout">100%</span>
+            <button id="btn-plan-zoom-in" class="btn btn-small btn-secondary" type="button" title="Zoom ind">+</button>
+            <button id="btn-plan-zoom-reset" class="btn btn-small btn-secondary" type="button" title="Tilpas til rude">Tilpas</button>
+          </div>
+          <button id="btn-open-tab-split" class="btn btn-small btn-secondary" type="button" title="Åbn rå PDF eller billede i ny fane">
+            ↗ Ny fane
+          </button>
+          <button id="btn-close-split" class="btn btn-small btn-danger" type="button" title="Luk side-om-side (Esc)">
+            ✕ Luk sammenligning
+          </button>
+        </div>
+      </section>
+
+      <section id="plan-compare-pane" class="plan-compare-pane hidden">
+        <div id="plan-compare-stage" class="plan-compare-stage">
+          <img id="plan-compare-img" alt="Uploadet skilteplan til sammenligning" draggable="false" />
+          <canvas id="plan-compare-hires" class="plan-compare-hires hidden" aria-hidden="true"></canvas>
+        </div>
+        <div class="plan-compare-footer">
+          <span>📄 Uploadet skilteplan (50 %)</span>
+          <span class="muted">Scroll / træk for at inspicere skilte</span>
+        </div>
+      </section>
+
       <section class="panel-left">
         <!-- Step 1: Upload -->
         <div class="card">
@@ -70,23 +109,36 @@
             <span class="step-badge">1</span>
             <h2>Upload skilteplan (PDF eller billede)</h2>
           </div>
-          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Træk PDF eller billede hertil">
-            <input id="file-input" type="file" accept="application/pdf,image/*" hidden />
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Træk en eller flere PDF'er eller billeder hertil">
+            <input id="file-input" type="file" accept="application/pdf,image/*" multiple hidden />
             <div id="dropzone-empty" class="dropzone-empty">
               <div class="drop-icon">📄</div>
-              <p><strong>Træk PDF eller billede hertil</strong></p>
-              <p class="muted">eller klik for at vælge fil, eller tryk <strong>Ctrl+V</strong> for at indsætte billede</p>
+              <p><strong>Træk en eller flere PDF'er / billeder hertil</strong></p>
+              <p class="muted">eller klik for at vælge filer (op til 6 kort i samme sag), eller tryk <strong>Ctrl+V</strong></p>
             </div>
             <div id="dropzone-preview" class="dropzone-preview hidden">
-              <img id="plan-preview-img" alt="Forhåndsvisning af skilteplan" />
+              <div id="preview-thumb-wrap" class="preview-thumb-wrap" title="Klik for at sammenligne side-om-side (½ / ½) med kortet">
+                <img id="plan-preview-img" alt="Forhåndsvisning af skilteplan" />
+                <span class="preview-open-badge" aria-hidden="true">⇔ ½/½</span>
+              </div>
               <div class="preview-meta">
                 <span id="plan-filename" class="filename"></span>
                 <div class="preview-actions">
+                  <button id="btn-split-compare" class="btn btn-small btn-primary" type="button" title="Vis skilteplan og kort side om side (50% / 50%)">
+                    ⇔ Side-om-side
+                  </button>
+                  <button id="btn-add-plan" class="btn btn-small btn-secondary" type="button" title="Tilføj flere omkørselskort eller PDF'er til samme sag">
+                    + Tilføj kort
+                  </button>
+                  <button id="btn-open-tab" class="btn btn-small btn-secondary" type="button" title="Åbn original PDF eller billede i ny fane">
+                    ↗
+                  </button>
                   <button id="btn-open-crop" class="btn btn-small btn-secondary" type="button">🔍 Zoom-udsnit</button>
                   <button id="btn-clear-file" class="btn btn-small btn-ghost" type="button">Fjern</button>
                 </div>
               </div>
             </div>
+            <div id="plan-thumbs-strip" class="plan-thumbs-strip hidden" aria-label="Uploadede kort i sagen"></div>
           </div>
           <div id="crop-preview-box" class="crop-preview-box hidden">
             <img id="crop-preview-img" alt="Nærbillede af arbejdsområde" />
@@ -115,20 +167,20 @@
           <div id="ai-box" class="ai-box hidden"></div>
 
           <details class="copilot-bridge">
-            <summary>💼 Brug M365 Copilot (uden API-nøgle)</summary>
+            <summary>💬 Brug Gemini / M365 Copilot (uden API-nøgle)</summary>
             <div class="copilot-bridge-body">
               <p class="muted">
-                Upload skilteplanen i <strong>M365 Copilot</strong>, kopiér prompten herunder, og indsæt Copilots svar:
+                Upload skilteplanen i <strong>gemini.google.com</strong> (dit Gemini Pro-abonnement) eller <strong>M365 Copilot</strong>, kopiér prompten herunder, og indsæt svaret:
               </p>
               <div class="copilot-actions">
                 <button id="btn-copy-copilot-prompt" class="btn btn-small btn-secondary" type="button">
-                  📋 Kopiér prompt til M365 Copilot
+                  📋 Kopiér prompt til Gemini / Copilot
                 </button>
               </div>
               <textarea
                 id="copilot-paste-input"
                 rows="3"
-                placeholder='Indsæt svaret fra M365 Copilot her (JSON eller tekst med koordinater)...'
+                placeholder='Indsæt JSON-svaret fra Gemini eller M365 Copilot her...'
               ></textarea>
               <button id="btn-apply-copilot" class="btn btn-small btn-primary" type="button">
                 Indlæs Copilot-svar
@@ -154,8 +206,30 @@
             <button id="btn-clear-draw" class="btn btn-small btn-ghost" type="button">Nulstil linjer</button>
           </div>
           <p id="draw-hint" class="hint muted">
-            Tip: Træk i de røde prikker på kortet for at justere spærringen, eller tegn manuelt (dobbeltklik for at afslutte).
+            Tip: Træk i de røde prikker for at flytte, klik på en rød/hvid strækning for at slette den, eller tegn manuelt (dobbeltklik for at afslutte).
           </p>
+
+          <div id="closure-confirm-box" class="closure-confirm-box hidden">
+            <div id="closure-confirm-status" class="closure-confirm-status"></div>
+          </div>
+
+          <div id="correction-save-box" class="correction-save-box hidden">
+            <div class="correction-save-head">
+              <span>✏️ AI-spærring rettet</span>
+              <span id="correction-diff-badge" class="correction-diff-badge"></span>
+            </div>
+            <div class="correction-save-row">
+              <input
+                id="correction-note-input"
+                type="text"
+                maxlength="220"
+                placeholder="Valgfri kort note (fx: manglede sidevej / for lang mod nord)"
+              />
+              <button id="btn-save-correction" class="btn btn-small btn-secondary" type="button">
+                💾 Gem rettelse
+              </button>
+            </div>
+          </div>
 
           <button id="btn-check" class="btn btn-primary btn-full" type="button">
             🔍 Tjek busruter mod Rejseplanen
@@ -194,12 +268,48 @@
       <form method="dialog" class="modal-card">
         <h3>Indstillinger</h3>
         <p class="muted">
-          Hvis du indtaster en gratis <strong>Gemini API-nøgle</strong>, kan appen automatisk aflæse koordinater, vejnavne og afspærring direkte fra uploadede billeder og PDF-skilteplaner. Nøglen gemmes kun lokalt i din browser.
+          Indtast din <strong>Gemini API-nøgle</strong>, så appen automatisk kan aflæse vejnavne, O45-skilte og spærringer direkte fra uploadede PDF- og billed-skilteplaner. Nøglen gemmes kun lokalt i din browser.
         </p>
         <div class="form-row">
-          <label for="gemini-key-input">Gemini API-nøgle (valgfri)</label>
+          <label for="gemini-key-input">Gemini API-nøgle (primær — fx med billing)</label>
           <input id="gemini-key-input" type="password" placeholder="AIza..." />
         </div>
+        <div class="form-row">
+          <label for="gemini-fallback-key-input">Gratis backup API-nøgle (valgfri — bruges automatisk ved 402/429)</label>
+          <input id="gemini-fallback-key-input" type="password" placeholder="AIza... (fra AI Studio Free Tier-projekt uden billing)" />
+        </div>
+        <div class="form-row">
+          <label for="ai-mode-select">AI-præcision (Gemini-model)</label>
+          <select id="ai-mode-select">
+            <option value="pro">Høj præcision — Pro på begge trin (anbefalet ved billing)</option>
+            <option value="balanced">Balanceret — Flash trin 1 + Pro kortmatch</option>
+            <option value="flash">Hurtig — Flash på begge trin</option>
+          </select>
+        </div>
+
+        <hr class="settings-divider" />
+
+        <div class="corrections-section">
+          <div class="corrections-header">
+            <div class="corrections-title-wrap">
+              <strong>Gemte AI-rettelser</strong>
+              <span id="corrections-count" class="corrections-count">0</span>
+            </div>
+            <div class="corrections-actions">
+              <button id="btn-export-corrections" class="btn btn-small btn-secondary" type="button">
+                ⬇️ Eksportér JSON
+              </button>
+              <button id="btn-clear-corrections" class="btn btn-small btn-ghost" type="button">
+                🗑️ Ryd alle
+              </button>
+            </div>
+          </div>
+          <p class="muted corrections-hint">
+            Gemte rettelser indeholder kun koordinater, AI-forslag og din note (aldrig API-nøgle eller PDF). Eksportér JSON-filen og del den for at forbedre analysen.
+          </p>
+          <div id="corrections-list" class="corrections-list"></div>
+        </div>
+
         <div class="modal-actions">
           <button id="btn-save-settings" class="btn btn-primary" type="button">Gem</button>
           <button class="btn btn-ghost" value="cancel">Luk</button>
@@ -228,6 +338,6 @@
     </dialog>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-    <script type="module" src="app.js?v=20261228z6"></script>
+    <script type="module" src="app.js?v=20261229r"></script>
   </body>
 </html>
