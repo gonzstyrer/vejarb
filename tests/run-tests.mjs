@@ -279,7 +279,7 @@ await test('polyLengthM, trimPolyEnd og minDistBetweenPolylines regner korrekt',
 });
 
 if (LIVE) {
-  console.log('\n=== 5. Live Rejseplanen-tests mod tests/cases.json (--live) ===');
+  console.log('\n=== 5. Live Ruteplan-tests mod tests/cases.json (--live) ===');
   const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, 'cases.json'), 'utf8'));
   for (const c of catalog.cases) {
     await test(`Live case: ${c.name}`, async () => {

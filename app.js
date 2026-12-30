@@ -4884,8 +4884,8 @@ $('btn-check').addEventListener('click', async () => {
   const origLabel = btn.textContent;
   btn.disabled = true;
   btn.classList.add('is-loading');
-  btn.textContent = 'Tjekker busruter mod Rejseplanen...';
-  setStatus('Henter stoppesteder, rutevarianter (inkl. skolebusser) og geometri fra Rejseplanen...');
+  btn.textContent = 'Tjekker busruter mod Ruteplan...';
+  setStatus('Henter stoppesteder, rutevarianter (inkl. skolebusser) og geometri fra Ruteplan...');
   statusEl.classList.add('is-loading');
 
   try {
